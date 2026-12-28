@@ -3,31 +3,44 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (assets are added to its release if it exists)"
+        required: true
 
 permissions:
   contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    # GitHub's macOS pool sometimes has no free runner and cancels the job; that must not block
+    # the Linux and Windows release. Re-run this workflow later to add the macOS archive.
+    continue-on-error: ${{ matrix.optional }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
-          - { target: linux-x64, runner: ubuntu-latest, test: true }
-          - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true }
-          - { target: macos-arm64, runner: macos-latest, test: true }
-          - { target: windows-x64, runner: windows-latest, test: false }
+          - { target: linux-x64, runner: ubuntu-latest, test: true, optional: false }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true, optional: false }
+          - { target: macos-arm64, runner: macos-latest, test: true, optional: true }
+          - { target: windows-x64, runner: windows-latest, test: false, optional: false }
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - name: Check the tag matches the version
         run: |
           version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' cli/main.blood)
-          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG does not match version $version"; exit 1; }
       - name: Install Blood
         run: .github/actions-install-blood.sh
       - name: Fetch packages
@@ -41,7 +54,7 @@ jobs:
         run: .github/smoke-test.sh "$PWD/bleak${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Package
         run: |
-          name="bleak-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          name="bleak-${TAG#v}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp bleak${{ runner.os == 'Windows' && '.exe' || '' }} README.md LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt "dist/$name/"
           cd dist
@@ -54,6 +67,7 @@ jobs:
 
   release:
     needs: build
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -62,10 +76,37 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Publish the release
+      - name: Require the Linux and Windows archives
+        run: |
+          v="${TAG#v}"
+          for f in "bleak-$v-linux-x64.tar.gz" "bleak-$v-linux-arm64.tar.gz" "bleak-$v-windows-x64.zip"; do
+            [ -f "dist/$f" ] || { echo "missing $f"; exit 1; }
+          done
+      - name: Publish or update the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "bleak $GITHUB_REF_NAME" --generate-notes
+          v="${TAG#v}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # keep archives an earlier run published, so the checksums cover everything
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'bleak-*' --skip-existing
+          fi
+          (cd dist && sha256sum bleak-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            mac="- **macOS (Apple silicon):** \`bleak-$v-macos-arm64.tar.gz\`"
+            [ -f "dist/bleak-$v-macos-arm64.tar.gz" ] || mac="- **macOS (Apple silicon):** coming shortly (the build is waiting for a GitHub macOS runner)."
+            cat > notes.md <<EOF
+          gitleaks 8.30.1, ported to Blood: the same 222 default rules, findings, reports and command line.
+          See the README for the known differences and BENCHMARKS.md for the measurements.
+
+          - **Linux:** \`bleak-$v-linux-x64.tar.gz\`, \`bleak-$v-linux-arm64.tar.gz\`
+          $mac
+          - **Windows (experimental):** \`bleak-$v-windows-x64.zip\`. It passes the smoke scan, but 7 of
+            the unit tests (file walking and git, written for Unix paths) do not pass on Windows yet.
+
+          Verify downloads with \`SHA256SUMS.txt\`.
+          EOF
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "bleak $TAG" --notes-file notes.md
+          fi
