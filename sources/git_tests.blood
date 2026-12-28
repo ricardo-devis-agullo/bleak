@@ -17,6 +17,7 @@ priv fn make_repo(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails 
     let _ = git(repo, ["config", "user.email", "zricethezav@example.com"])?
     let _ = git(repo, ["config", "user.name", "Zachary Rice"])?
     let _ = git(repo, ["config", "commit.gpgsign", "false"])?
+    let _ = git(repo, ["config", "core.autocrlf", "false"])?
     repo.clone()
 }
 

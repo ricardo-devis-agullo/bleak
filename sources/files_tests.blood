@@ -75,12 +75,12 @@ test "walker reports root-prefixed files like gitleaks and skips empty large and
             paths.push(target.path.clone())
         }
         assert paths.len() == 2
-        assert paths.contains(std.path.join(root, "main.go"))
-        assert paths.contains(std.path.join(root, "sub/api.go"))
-        assert !paths.contains(root)
-        assert !paths.contains(std.path.join(root, "empty"))
-        assert !paths.contains(std.path.join(root, "big"))
-        assert !paths.contains(std.path.join(root, "allowed.txt"))
+        assert paths.contains(slash_path(std.path.join(root, "main.go")))
+        assert paths.contains(slash_path(std.path.join(root, "sub/api.go")))
+        assert !paths.contains(slash_path(root))
+        assert !paths.contains(slash_path(std.path.join(root, "empty")))
+        assert !paths.contains(slash_path(std.path.join(root, "big")))
+        assert !paths.contains(slash_path(std.path.join(root, "allowed.txt")))
     }
 }
 
@@ -99,14 +99,19 @@ test "walker covers the nogit fixture shape" {
             paths.push(target.path.clone())
         }
         assert paths.len() == 3
-        assert paths.contains(std.path.join(root, ".env.prod"))
-        assert paths.contains(std.path.join(root, "api.go"))
-        assert paths.contains(std.path.join(root, "main.go"))
-        assert !paths.contains(std.path.join(root, ".gitleaksignore"))
+        assert paths.contains(slash_path(std.path.join(root, ".env.prod")))
+        assert paths.contains(slash_path(std.path.join(root, "api.go")))
+        assert paths.contains(slash_path(std.path.join(root, "main.go")))
+        assert !paths.contains(slash_path(std.path.join(root, ".gitleaksignore")))
     }
 }
 
 test "walker skips symlinks unless following them and then uses the resolved target" {
+    if std.os.target() is .Windows {
+        // Creating symlinks on Windows requires elevation/Developer Mode, and lstat on a
+        // Windows file symlink reports size 0 so both gitleaks and bleak skip it.
+        return
+    }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bleak-links")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -206,7 +211,7 @@ test "fragments match real gitleaks output for the same tree" {
 
         let targets = walk(root, empty_config()?, WalkOptions {})
         let lines: Vec<str> = []
-        let prefix = "$root/"
+        let prefix = "${slash_path(root)}/"
         for target in targets {
             assert target.path.starts_with(prefix)
             let rel = target.path[prefix.len()..]
@@ -246,11 +251,15 @@ test "walker treats a file root as one target like filepath.WalkDir" {
         let file_root = std.path.join(root, "one.txt")
         let got = walk(file_root, empty_config()?, WalkOptions {})
         assert got.len() == 1
-        assert got[0].path == file_root
+        assert got[0].path == slash_path(file_root)
     }
 }
 
 test "walker skips permission denied directories with a warning" {
+    if std.os.target() is .Windows {
+        // Unix chmod 000 does not restrict directory listing on Windows.
+        return
+    }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bleak-denied")?
         defer std.r#test.TempDir.close_quiet(move t)
