@@ -17,7 +17,7 @@ curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
 (cd "$tmp" && grep "  $asset\$" SHA256SUMS.txt > sum.txt && { sha256sum -c sum.txt 2>/dev/null || shasum -a 256 -c sum.txt; })
 mkdir -p "$dir"
 case "$asset" in
-  *.zip) unzip -q -o "$tmp/$asset" -d "$dir"; bin="$dir/bin" ;;
+  *.zip) if command -v unzip > /dev/null; then unzip -q -o "$tmp/$asset" -d "$dir"; else 7z x -y -o"$dir" "$tmp/$asset" > /dev/null; fi; bin="$dir/bin" ;;
   *) tar -xzf "$tmp/$asset" -C "$dir"; bin="$dir" ;;
 esac
 if command -v cygpath > /dev/null; then bin=$(cygpath -w "$bin"); fi
