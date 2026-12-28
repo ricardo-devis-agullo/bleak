@@ -22,7 +22,7 @@ baselines and exit codes. It is faster, especially on large and minified files; 
 bleak is not affiliated with the gitleaks project. All credit for the rules and the detection
 design goes to gitleaks and its contributors.
 
-> **Status:** early (0.x). Blood itself is pre-alpha, and its Windows toolchain is experimental.
+> **Status:** early (0.x). Blood itself is pre-alpha.
 > Compare bleak with gitleaks on your own inputs before relying on it.
 
 ## Install
@@ -35,7 +35,7 @@ against `SHA256SUMS.txt`:
 | Linux x86-64 (x86-64-v3, AVX2) | `bleak-<version>-linux-x64.tar.gz` |
 | Linux arm64 (Armv8.2 with dot product) | `bleak-<version>-linux-arm64.tar.gz` |
 | macOS Apple silicon | `bleak-<version>-macos-arm64.tar.gz` |
-| Windows x86-64 (experimental) | `bleak-<version>-windows-x64.zip` |
+| Windows x86-64 | `bleak-<version>-windows-x64.zip` |
 
 ```sh
 tar -xzf bleak-0.1.0-macos-arm64.tar.gz
@@ -73,6 +73,8 @@ Configuration works as in gitleaks: `--config`, `GITLEAKS_CONFIG`, `GITLEAKS_CON
   example `app.browser.js`) is treated as a Brotli archive and skipped. bleak scans such files.
 - Unicode case folding in `(?i)` patterns covers ASCII only. gitleaks also folds, for example,
   the Kelvin sign `K` to `k`.
+- On Windows, a file whose ACL denies read access is skipped with a warning. gitleaks run as
+  Administrator can still read such a file.
 - Log output and the banner differ in wording.
 
 If you find any other difference, please [open an issue](../../issues) with a minimal input.

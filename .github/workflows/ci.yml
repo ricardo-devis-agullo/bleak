@@ -19,7 +19,7 @@ jobs:
           - { target: linux-x64, runner: ubuntu-latest, test: true }
           - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true }
           - { target: macos-arm64, runner: macos-latest, test: true }
-          - { target: windows-x64, runner: windows-latest, test: false }
+          - { target: windows-x64, runner: windows-latest, test: true }
     defaults:
       run:
         shell: bash
