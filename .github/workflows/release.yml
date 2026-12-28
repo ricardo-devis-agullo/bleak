@@ -29,7 +29,7 @@ jobs:
           - { target: linux-x64, runner: ubuntu-latest, test: true, optional: false }
           - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true, optional: false }
           - { target: macos-arm64, runner: macos-latest, test: true, optional: true }
-          - { target: windows-x64, runner: windows-latest, test: false, optional: false }
+          - { target: windows-x64, runner: windows-latest, test: true, optional: false }
     defaults:
       run:
         shell: bash
@@ -103,8 +103,7 @@ jobs:
 
           - **Linux:** \`bleak-$v-linux-x64.tar.gz\`, \`bleak-$v-linux-arm64.tar.gz\`
           $mac
-          - **Windows (experimental):** \`bleak-$v-windows-x64.zip\`. It passes the smoke scan, but 7 of
-            the unit tests (file walking and git, written for Unix paths) do not pass on Windows yet.
+          - **Windows:** \`bleak-$v-windows-x64.zip\`
 
           Verify downloads with \`SHA256SUMS.txt\`.
           EOF
