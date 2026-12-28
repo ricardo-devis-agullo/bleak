@@ -1,0 +1,22 @@
+namespace bleak.chunkdump
+
+/// Developer tool: print both chunkers' fragment ranges (`a` = sources, `b` = cli) for each file.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        for p in std.os.args() {
+            let data = std.sys.Fs.read(p) catch { _ => continue }
+            let b: [u8] = data
+            let pos: u64 = 0
+            for f in bleak.sources.fragments_from_bytes(b, p, "") {
+                out.push_str("a\t$p\t$pos\t${pos + f.raw.len()}\t${f.start_line}\n")
+                pos += f.raw.len()
+            }
+            for r in bleak.sources.chunk_ranges(b) {
+                out.push_str("b\t$p\t${r.0}\t${r.1}\n")
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 1 }
+        0
+    }
+}

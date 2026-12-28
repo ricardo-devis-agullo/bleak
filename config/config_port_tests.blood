@@ -1,0 +1,1054 @@
+namespace bleak.config
+
+// Ported from upstream/config/config_test.go. TOML fixtures are embedded verbatim from
+// upstream/testdata/config; extend fixtures are written into MemFs at their upstream paths.
+
+priv const SIMPLE_TOML: str = r##"title = "gitleaks config"
+# https://learnxinyminutes.com/docs/toml/ for toml reference
+
+[[rules]]
+    description = "1Password Secret Key"
+    id = "1password-secret-key"
+    regex = '''A3-[A-Z0-9]{6}-(?:(?:[A-Z0-9]{11})|(?:[A-Z0-9]{6}-[A-Z0-9]{5}))-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}'''
+    tags = ["1Password"]
+
+[[rules]]
+    description = "AWS Access Key"
+    id = "aws-access-key"
+    regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''
+    tags = ["key", "AWS"]
+
+[[rules]]
+    description = "AWS Secret Key"
+    id = "aws-secret-key"
+    regex = '''(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}'''
+    tags = ["key", "AWS"]
+
+[[rules]]
+    description = "AWS MWS key"
+    id = "aws-mws-key"
+    regex = '''amzn\.mws\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'''
+    tags = ["key", "AWS", "MWS"]
+
+[[rules]]
+    description = "Facebook Secret Key"
+    id = "facebook-secret-key"
+    regex = '''(?i)(facebook|fb)(.{0,20})?(?-i)['\"][0-9a-f]{32}['\"]'''
+    tags = ["key", "Facebook"]
+
+[[rules]]
+    description = "Facebook Client ID"
+    id = "facebook-client-id"
+    regex = '''(?i)(facebook|fb)(.{0,20})?['\"][0-9]{13,17}['\"]'''
+    tags = ["key", "Facebook"]
+
+[[rules]]
+    description = "Twitter Secret Key"
+    id = "twitter-secret-key"
+    regex = '''(?i)twitter(.{0,20})?['\"][0-9a-z]{35,44}['\"]'''
+    tags = ["key", "Twitter"]
+
+[[rules]]
+    description = "Twitter Client ID"
+    id = "twitter-client-id"
+    regex = '''(?i)twitter(.{0,20})?['\"][0-9a-z]{18,25}['\"]'''
+    tags = ["client", "Twitter"]
+
+[[rules]]
+    description = "Github Personal Access Token"
+    id = "github-pat"
+    regex = '''ghp_[0-9a-zA-Z]{36}'''
+    tags = ["key", "Github"]
+[[rules]]
+    description = "Github OAuth Access Token"
+    id = "github-oauth"
+    regex = '''gho_[0-9a-zA-Z]{36}'''
+    tags = ["key", "Github"]
+[[rules]]
+    id = "github-app"
+    description = "Github App Token"
+    regex = '''(ghu|ghs)_[0-9a-zA-Z]{36}'''
+    tags = ["key", "Github"]
+[[rules]]
+    id = "github-refresh"
+    description = "Github Refresh Token"
+    regex = '''ghr_[0-9a-zA-Z]{76}'''
+    tags = ["key", "Github"]
+
+[[rules]]
+    id = "linkedin-client"
+    description = "LinkedIn Client ID"
+    regex = '''(?i)linkedin(.{0,20})?(?-i)[0-9a-z]{12}'''
+    tags = ["client", "LinkedIn"]
+
+[[rules]]
+    id = "linkedin-secret"
+    description = "LinkedIn Secret Key"
+    regex = '''(?i)linkedin(.{0,20})?[0-9a-z]{16}'''
+    tags = ["secret", "LinkedIn"]
+
+[[rules]]
+    id = "slack"
+    description = "Slack"
+    regex = '''xox[baprs]-(?:[0-9a-zA-Z]{10,48})?'''
+    tags = ["key", "Slack"]
+
+[[rules]]
+    id = "apkey"
+    description = "Asymmetric Private Key"
+    regex = '''-----BEGIN (?:(?:EC|PGP|DSA|RSA|OPENSSH) )?PRIVATE KEY(?: BLOCK)?-----'''
+    tags = ["key", "AsymmetricPrivateKey"]
+
+[[rules]]
+    id = "google"
+    description = "Google API key"
+    regex = '''AIza[0-9A-Za-z\-_]{35}'''
+    tags = ["key", "Google"]
+
+[[rules]]
+    id = "google"
+    description = "Google (GCP) Service Account"
+    regex = '''"type": "service_account"'''
+    tags = ["key", "Google"]
+
+[[rules]]
+    id = "heroku"
+    description = "Heroku API key"
+    regex = '''(?i)heroku(.{0,20})?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'''
+    tags = ["key", "Heroku"]
+
+[[rules]]
+    id = "mailchimp"
+    description = "MailChimp API key"
+    regex = '''(?i)(mailchimp|mc)(.{0,20})?[0-9a-f]{32}-us[0-9]{1,2}'''
+    tags = ["key", "Mailchimp"]
+
+[[rules]]
+    id = "mailgun"
+    description = "Mailgun API key"
+    regex = '''((?i)(mailgun|mg)(.{0,20})?)?key-[0-9a-z]{32}'''
+    tags = ["key", "Mailgun"]
+
+[[rules]]
+    id = "paypal"
+    description = "PayPal Braintree access token"
+    regex = '''access_token\$production\$[0-9a-z]{16}\$[0-9a-f]{32}'''
+    tags = ["key", "Paypal"]
+
+[[rules]]
+    id = "piacatic"
+    description = "Picatic API key"
+    regex = '''sk_live_[0-9a-z]{32}'''
+    tags = ["key", "Picatic"]
+
+[[rules]]
+    id = "sendgrid"
+    description = "SendGrid API Key"
+    regex = '''SG\.[\w_]{16,32}\.[\w_]{16,64}'''
+    tags = ["key", "SendGrid"]
+
+[[rules]]
+    description = "Sidekiq Secret"
+    id = "sidekiq-secret"
+    regex = '''(?i)(?:BUNDLE_ENTERPRISE__CONTRIBSYS__COM|BUNDLE_GEMS__CONTRIBSYS__COM)(?:[0-9a-z\-_\t .]{0,20})(?:[\s|']|[\s|"]){0,3}(?:=|>|:=|\|\|:|<=|=>|:)(?:'|\"|\s|=|\x60){0,5}([a-f0-9]{8}:[a-f0-9]{8})(?:['|\"|\n|\r|\s|\x60|;]|$)'''
+    secretGroup = 1
+    keywords = [
+        "bundle_enterprise__contribsys__com","bundle_gems__contribsys__com",
+    ]
+
+[[rules]]
+    description = "Sidekiq Sensitive URL"
+    id = "sidekiq-sensitive-url"
+    regex  = '''(?i)\b(http(?:s??):\/\/)([a-f0-9]{8}:[a-f0-9]{8})@(?:gems.contribsys.com|enterprise.contribsys.com)(?:[\/|\#|\?|:]|$)'''
+    secretGroup = 2
+    keywords = [
+        "gems.contribsys.com","enterprise.contribsys.com",
+    ]
+
+[[rules]]
+    id = "slack-webhook"
+    description = "Slack Webhook"
+    regex = '''https://hooks.slack.com/services/T[a-zA-Z0-9_]{8}/B[a-zA-Z0-9_]{8,12}/[a-zA-Z0-9_]{24}'''
+    tags = ["key", "slack"]
+
+[[rules]]
+    id = "stripe"
+    description = "Stripe API key"
+    regex = '''(?i)stripe(.{0,20})?[sr]k_live_[0-9a-zA-Z]{24}'''
+    tags = ["key", "Stripe"]
+
+[[rules]]
+    id = "square"
+    description = "Square access token"
+    regex = '''sq0atp-[0-9A-Za-z\-_]{22}'''
+    tags = ["key", "square"]
+
+[[rules]]
+    id = "square-oauth"
+    description = "Square OAuth secret"
+    regex = '''sq0csp-[0-9A-Za-z\-_]{43}'''
+    tags = ["key", "square"]
+
+[[rules]]
+    id = "twilio"
+    description = "Twilio API key"
+    regex = '''(?i)twilio(.{0,20})?SK[0-9a-f]{32}'''
+    tags = ["key", "twilio"]
+
+[[rules]]
+    id = "dynatrace"
+    description = "Dynatrace ttoken"
+    regex = '''dt0[a-zA-Z]{1}[0-9]{2}\.[A-Z0-9]{24}\.[A-Z0-9]{64}'''
+    tags = ["key", "Dynatrace"]
+
+[[rules]]
+    id = "shopify"
+    description = "Shopify shared secret"
+    regex = '''shpss_[a-fA-F0-9]{32}'''
+    tags = ["key", "Shopify"]
+
+[[rules]]
+    id = "shopify-access"
+    description = "Shopify access token"
+    regex = '''shpat_[a-fA-F0-9]{32}'''
+    tags = ["key", "Shopify"]
+
+[[rules]]
+    id = "shopify-custom"
+    description = "Shopify custom app access token"
+    regex = '''shpca_[a-fA-F0-9]{32}'''
+    tags = ["key", "Shopify"]
+
+[[rules]]
+    id = "shopify-private"
+    description = "Shopify private app access token"
+    regex = '''shppa_[a-fA-F0-9]{32}'''
+    tags = ["key", "Shopify"]
+
+[[rules]]
+    id = "pypi"
+    description = "PyPI upload token"
+    regex = '''pypi-AgEIcHlwaS5vcmc[A-Za-z0-9-_]{50,1000}'''
+    tags = ["key", "pypi"]
+"##
+
+priv const GENERIC_TOML: str = r##"title = "gitleaks config"
+
+[[rules]]
+id = "generic-api-key"
+description = "Generic API Key"
+regex = '''(?i)(?:key|api|token|secret|client|passwd|password|auth|access)(?:[0-9a-z\-_\t .]{0,20})(?:[\s|']|[\s|"]){0,3}(?:=|>|:{1,3}=|\|\|:|<=|=>|:|\?=)(?:'|\"|\s|=|\x60){0,5}([0-9a-z\-_.=]{10,150})(?:['|\"|\n|\r|\s|\x60|;]|$)'''
+entropy = 3.5
+keywords = [
+    "key","api","token","secret","client","passwd","password","auth","access",
+]
+"##
+
+priv const VALID_RULE_PATH_ONLY_TOML: str = r##"[[rules]]
+description = "Python Files"
+id = "python-files-only"
+path = '''.py'''
+"##
+
+priv const VALID_RULE_REGEX_ESCAPED_CHARACTER_GROUP_TOML: str = r##"[[rules]]
+    id = "pypi-upload-token"
+    description = "PyPI upload token"
+    regex = '''pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,1000}'''
+    tags = ["key", "pypi"]
+"##
+
+priv const VALID_RULE_ENTROPY_GROUP_TOML: str = r##"[[rules]]
+id = "discord-api-key"
+description = "Discord API key"
+regex = '''(?i)(discord[a-z0-9_ .\-,]{0,25})(=|>|:=|\|\|:|<=|=>|:).{0,5}['\"]([a-h0-9]{64})['\"]'''
+secretGroup = 3
+entropy = 3.5
+"##
+
+priv const VALID_ALLOWLIST_GLOBAL_OLD_COMPAT_TOML: str = r##"[allowlist]
+stopwords = ["0989c462-69c9-49fa-b7d2-30dc5c576a97"]
+"##
+
+priv const VALID_ALLOWLIST_GLOBAL_MULTIPLE_TOML: str = r##"[[rules]]
+id = "test"
+regex = '''token = "(.+)"'''
+
+[[allowlists]]
+regexes = ["^changeit$"]
+[[allowlists]]
+condition = "AND"
+paths = ["^node_modules/.*"]
+stopwords = ["mock"]
+"##
+
+priv const VALID_ALLOWLIST_GLOBAL_TARGET_RULES_TOML: str = r##"[[rules]]
+id = "github-app-token"
+regex = '''(?:ghu|ghs)_[0-9a-zA-Z]{36}'''
+
+[[rules]]
+id = "github-oauth"
+regex = '''gho_[0-9a-zA-Z]{36}'''
+
+[[rules]]
+id = "github-pat"
+regex = '''ghp_[0-9a-zA-Z]{36}'''
+
+
+[[allowlists]]
+regexes = ['''.*fake.*''']
+[[allowlists]]
+targetRules = ["github-app-token", "github-pat"]
+paths = [
+    '''(?:^|/)@octokit/auth-token/README\.md$''',
+]
+"##
+
+priv const VALID_ALLOWLIST_GLOBAL_REGEX_TOML: str = r##"[allowlist]
+    regexes = ['''AKIALALEM.L33243OLIA''']
+"##
+
+priv const VALID_ALLOWLIST_RULE_OLD_COMPAT_TOML: str = r##"[[rules]]
+    id = "example"
+    regex = '''example\d+'''
+    [rules.allowlist]
+        regexes = ['''123''']
+"##
+
+priv const VALID_ALLOWLIST_RULE_REGEX_TOML: str = r##"title = "simple config with allowlist for aws"
+
+[[rules]]
+    description = "AWS Access Key"
+    id = "aws-access-key"
+    regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''
+    tags = ["key", "AWS"]
+    [[rules.allowlists]]
+        regexes = ['''AKIALALEMEL33243OLIA''']
+"##
+
+priv const VALID_ALLOWLIST_RULE_COMMIT_TOML: str = r##"title = "simple config with allowlist for a specific commit"
+
+[[rules]]
+    description = "AWS Access Key"
+    id = "aws-access-key"
+    regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''
+    tags = ["key", "AWS"]
+    [[rules.allowlists]]
+        commits = ['''allowthiscommit''']
+"##
+
+priv const VALID_ALLOWLIST_RULE_PATH_TOML: str = r##"title = "simple config with allowlist for .go files"
+
+[[rules]]
+    description = "AWS Access Key"
+    id = "aws-access-key"
+    regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''
+    tags = ["key", "AWS"]
+    [[rules.allowlists]]
+        paths = ['''.go''']
+"##
+
+priv const VALID_EXTEND_TOML: str = r##"[extend]
+path="../testdata/config/valid/extend_base_1.toml"
+
+[[rules]]
+    description = "AWS Secret Key"
+    id = "aws-secret-key"
+    regex = '''(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}'''
+    tags = ["key", "AWS"]
+"##
+
+priv const VALID_EXTEND_BASE_1_TOML: str = r##"title = "gitleaks extended 1"
+
+[extend]
+path="../testdata/config/valid/extend_base_2.toml"
+
+[[rules]]
+    description = "AWS Access Key"
+    id = "aws-access-key"
+    regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''
+    tags = ["key", "AWS"]
+"##
+
+priv const VALID_EXTEND_BASE_2_TOML: str = r##"title = "gitleaks extended 2"
+
+[extend]
+path="../testdata/config/extend_3.toml"
+
+[[rules]]
+    description = "AWS Secret Key"
+    id = "aws-secret-key-again"
+    regex = '''(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}'''
+    tags = ["key", "AWS"]
+"##
+
+priv const VALID_EXTEND_BASE_3_TOML: str = r##"title = "gitleaks extended 3"
+
+## This should not be loaded since we can only extend configs to a depth of 3
+
+[[rules]]
+    id = "aws-secret-key-again-again"
+    description = "AWS Secret Key"
+    regex = '''(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}'''
+    tags = ["key", "AWS"]
+"##
+
+priv const VALID_EXTEND_DISABLED_TOML: str = r##"title = "gitleaks extend disable"
+
+[extend]
+path = "../testdata/config/valid/extend_disabled_base.toml"
+disabledRules = [
+    'custom-rule1'
+]
+
+[[rules]]
+id = "pypi-upload-token"
+regex = '''pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,1000}'''
+"##
+
+priv const VALID_EXTEND_DISABLED_BASE_TOML: str = r##"title = "gitleaks extended 3"
+
+
+[[rules]]
+id = "aws-secret-key"
+regex = '''(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}'''
+tags = ["key", "AWS"]
+
+[[rules]]
+id = "custom-rule1"
+regex = '''[Cc]ustom!'''
+"##
+
+priv const VALID_EXTEND_RULE_NO_REGEXPATH_TOML: str = r##"[extend]
+path="../testdata/config/valid/extend_base_3.toml"
+
+[[rules]]
+id = "aws-secret-key-again-again"
+[[rules.allowlists]]
+description = "False positive. Keys used for colors match the rule, and should be excluded."
+paths = ['''something.py''']
+"##
+
+priv const VALID_EXTEND_RULE_OVERRIDE_DESCRIPTION_TOML: str = r##"title = "override a built-in rule's description"
+
+[extend]
+path = "../testdata/config/simple.toml"
+
+[[rules]]
+id = "aws-access-key"
+description = "Puppy Doggy"
+"##
+
+priv const VALID_EXTEND_RULE_OVERRIDE_PATH_TOML: str = r##"title = "override a built-in rule's path"
+
+[extend]
+path = "../testdata/config/simple.toml"
+
+[[rules]]
+id = "aws-access-key"
+path = '''(?:puppy)'''
+"##
+
+priv const VALID_EXTEND_RULE_OVERRIDE_REGEX_TOML: str = r##"title = "override a built-in rule's regex"
+
+[extend]
+path = "../testdata/config/simple.toml"
+
+[[rules]]
+id = "aws-access-key"
+regex = '''(?:a)'''
+"##
+
+priv const VALID_EXTEND_RULE_OVERRIDE_SECRET_GROUP_TOML: str = r##"title = "override a built-in rule's secretGroup"
+
+[extend]
+path = "../testdata/config/simple.toml"
+
+[[rules]]
+id = "aws-access-key"
+regex = '''(a)(a)'''
+secretGroup = 2
+"##
+
+priv const VALID_EXTEND_RULE_OVERRIDE_ENTROPY_TOML: str = r##"title = "override a built-in rule's entropy"
+
+[extend]
+path = "../testdata/config/simple.toml"
+
+[[rules]]
+id = "aws-access-key"
+entropy = 999
+"##
+
+priv const VALID_EXTEND_RULE_OVERRIDE_KEYWORDS_TOML: str = r##"title = "override a built-in rule's keywords"
+
+[extend]
+path = "../testdata/config/simple.toml"
+
+[[rules]]
+id = "aws-access-key"
+keywords = ["puppy"]
+"##
+
+priv const VALID_EXTEND_RULE_OVERRIDE_TAGS_TOML: str = r##"title = "override a built-in rule's tags"
+
+[extend]
+path = "../testdata/config/simple.toml"
+
+[[rules]]
+id = "aws-access-key"
+tags = ["puppy"]
+"##
+
+priv const VALID_EXTEND_RULE_ALLOWLIST_OR_TOML: str = r##"title = "gitleaks extended 3"
+
+[extend]
+path="../testdata/config/valid/extend_rule_allowlist_base.toml"
+
+[[rules]]
+    id = "aws-secret-key-again-again"
+[[rules.allowlists]]
+    commits = ['''abcdefg1''']
+    regexes = ['''foo.+bar''']
+    regexTarget = "line"
+    paths = ['''ignore\.xaml''']
+    stopwords = ['''example''']
+"##
+
+priv const VALID_EXTEND_RULE_ALLOWLIST_AND_TOML: str = r##"title = "gitleaks extended 3"
+
+[extend]
+path="../testdata/config/valid/extend_rule_allowlist_base.toml"
+
+[[rules]]
+    id = "aws-secret-key-again-again"
+[[rules.allowlists]]
+    condition = "AND"
+    commits = ['''abcdefg1''']
+    regexes = ['''foo.+bar''']
+    regexTarget = "line"
+    paths = ['''ignore\.xaml''']
+    stopwords = ['''example''']
+"##
+
+priv const VALID_EXTEND_RULE_ALLOWLIST_BASE_TOML: str = r##"title = "gitleaks extended 3"
+
+## This should not be loaded since we can only extend configs to a depth of 3
+
+[[rules]]
+    id = "aws-secret-key-again-again"
+    description = "AWS Secret Key"
+    regex = '''(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}'''
+    tags = ["key", "AWS"]
+[[rules.allowlists]]
+    stopwords = ["fake"]
+"##
+
+priv const VALID_EXTEND_BASE_RULE_INCLUDING_KEYWORDS_WITH_ATTRIBUTE_TOML: str = r##"title = "gitleaks extended 3"
+
+[extend]
+path="../testdata/config/valid/extend_rule_keywords_base.toml"
+
+[[rules]]
+    id = "aws-secret-key-again-again"
+    description = "A new description"
+"##
+
+priv const VALID_EXTEND_RULE_NEW_TOML: str = r##"title = "gitleaks extended 3"
+
+[extend]
+path="../testdata/config/valid/extend_rule_keywords_base.toml"
+
+[[rules]]
+    id = "aws-rule-that-is-not-in-base"
+    keywords = ["CMS"]
+"##
+
+priv const VALID_EXTEND_RULE_KEYWORDS_BASE_TOML: str = r##"title = "gitleaks extended 3"
+
+## This should not be loaded since we can only extend configs to a depth of 3
+
+[[rules]]
+    id = "aws-secret-key-again-again"
+    description = "AWS Secret Key"
+    regex = '''(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}'''
+    tags = ["key", "AWS"]
+    keywords = ["AWS"]
+[[rules.allowlists]]
+    stopwords = ["fake"]
+"##
+
+priv const INVALID_RULE_MISSING_ID_TOML: str = r##"title = "gitleaks config"
+
+[[rules]]
+description = "Discord API key"
+regex = '''(?i)(discord[a-z0-9_ .\-,]{0,25})(=|>|:=|\|\|:|<=|=>|:).{0,5}['\"]([a-h0-9]{64})['\"]'''
+secretGroup = 5
+entropy = 3.5
+"##
+
+priv const INVALID_RULE_NO_REGEX_OR_PATH_TOML: str = r##"title = "gitleaks config"
+
+[[rules]]
+id = 'discord-api-key'
+description = "Discord API key"
+"##
+
+priv const INVALID_RULE_BAD_ENTROPY_GROUP_TOML: str = r##"title = "gitleaks config"
+
+[[rules]]
+id = "discord-api-key"
+description = "Discord API key"
+regex = '''(?i)(discord[a-z0-9_ .\-,]{0,25})(=|>|:=|\|\|:|<=|=>|:).{0,5}['\"]([a-h0-9]{64})['\"]'''
+secretGroup = 5
+entropy = 3.5
+"##
+
+priv const INVALID_ALLOWLIST_GLOBAL_EMPTY_TOML: str = r##"
+[[allowlists]]
+"##
+
+priv const INVALID_ALLOWLIST_GLOBAL_OLD_AND_NEW_TOML: str = r##"[allowlist]
+regexes = ['''123''']
+[[allowlists]]
+regexes = ['''456''']
+"##
+
+priv const INVALID_ALLOWLIST_GLOBAL_TARGET_RULE_ID_TOML: str = r##"[[rules]]
+id = "github-app-token"
+regex = '''(?:ghu|ghs)_[0-9a-zA-Z]{36}'''
+
+[[allowlists]]
+targetRules = ["github-app-token", "github-pat"]
+regexes = ['''.*fake.*''']
+"##
+
+priv const INVALID_ALLOWLIST_GLOBAL_REGEXTARGET_TOML: str = r##"[[allowlists]]
+regexTarget = "mtach"
+regexes = ['''456''']
+"##
+
+priv const INVALID_ALLOWLIST_RULE_EMPTY_TOML: str = r##"[[rules]]
+id = "example"
+regex = '''example\d+'''
+    [[rules.allowlists]]
+"##
+
+priv const INVALID_ALLOWLIST_RULE_OLD_AND_NEW_TOML: str = r##"[[rules]]
+id = "example"
+regex = '''example\d+'''
+    [rules.allowlist]
+    regexes = ['''123''']
+    [[rules.allowlists]]
+    regexes = ['''456''']
+"##
+
+priv const INVALID_ALLOWLIST_RULE_REGEXTARGET_TOML: str = r##"[[rules]]
+id = "example"
+regex = '''example\d+'''
+    [[rules.allowlists]]
+    regexTarget = "mtach"
+    regexes = ['''456''']
+"##
+
+priv const INVALID_EXTEND_INVALID_RULEID_TOML: str = r##"[extend]
+useDefault = true
+
+[[rules]]
+
+[[rules.allowlists]]
+paths = ['^.*\.(xml|log|json)$']
+"##
+
+priv const INVALID_EXTEND_INVALID_BASE_TOML: str = r##"title = "gitleaks extended 1"
+
+[extend]
+path="../testdata/config/invalid/does_not_exist.toml"
+
+[[rules]]
+    description = "AWS Access Key"
+    id = "aws-access-key"
+    regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''
+    tags = ["key", "AWS"]
+"##
+
+priv fn port_seed_extend_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("../testdata/config/valid")?
+    std.sys.Fs.make_dir_all("../testdata/config/invalid")?
+    std.sys.write_text("../testdata/config/simple.toml", SIMPLE_TOML)?
+    std.sys.write_text("../testdata/config/valid/extend_base_1.toml", VALID_EXTEND_BASE_1_TOML)?
+    std.sys.write_text("../testdata/config/valid/extend_base_2.toml", VALID_EXTEND_BASE_2_TOML)?
+    std.sys.write_text("../testdata/config/valid/extend_base_3.toml", VALID_EXTEND_BASE_3_TOML)?
+    std.sys.write_text("../testdata/config/valid/extend_disabled_base.toml", VALID_EXTEND_DISABLED_BASE_TOML)?
+    std.sys.write_text("../testdata/config/valid/extend_rule_allowlist_base.toml", VALID_EXTEND_RULE_ALLOWLIST_BASE_TOML)?
+    std.sys.write_text("../testdata/config/valid/extend_rule_keywords_base.toml", VALID_EXTEND_RULE_KEYWORDS_BASE_TOML)?
+}
+
+priv fn port_load_fixture(text: str, path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    port_seed_extend_files() catch { _ => fail ConfigError { msg: "fixture filesystem error" } }
+    load_text(text, path)?
+}
+
+priv fn port_load_error(text: str, path: str) -> str needs { std.sys.Fs } {
+    port_seed_extend_files() catch { e => return "fixture filesystem error: $e" }
+    let r = try load_text(text, path)
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+priv fn port_assert_strings(got: Vec<str>, want: Vec<str>) {
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        assert got[i] == want[i]
+    }
+}
+
+priv fn port_assert_rule(rule: Rule, id: str, description: str, regex_source: str, path_source: str, entropy: f64, secret_group: u64, keywords: Vec<str>, tags: Vec<str>) {
+    assert rule.id == id
+    assert rule.description == description
+    assert rule.regex_source == regex_source
+    assert rule.path_source == path_source
+    assert rule.entropy == entropy
+    assert rule.secret_group == secret_group
+    port_assert_strings(rule.keywords, keywords)
+    port_assert_strings(rule.tags, tags)
+}
+
+priv fn port_rule_by_id(c: Config, id: str) -> Rule {
+    let .Some(i) = c.rule_index(id) else { assert false }
+    c.rules[i].clone()
+}
+
+test "translate generic" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(GENERIC_TOML, "../testdata/config/generic.toml")?
+        assert c.title == "gitleaks config"
+        assert c.rules.len() == 1
+        port_assert_rule(c.rules[0], "generic-api-key", "Generic API Key", r#"(?i)(?:key|api|token|secret|client|passwd|password|auth|access)(?:[0-9a-z\-_\t .]{0,20})(?:[\s|']|[\s|"]){0,3}(?:=|>|:{1,3}=|\|\|:|<=|=>|:|\?=)(?:'|\"|\s|=|\x60){0,5}([0-9a-z\-_.=]{10,150})(?:['|\"|\n|\r|\s|\x60|;]|$)"#, "", 3.5, 0, ["key", "api", "token", "secret", "client", "passwd", "password", "auth", "access"], [])
+        assert c.rules[0].regex.is_some()
+    }
+}
+
+test "translate rule path only" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_RULE_PATH_ONLY_TOML, "../testdata/config/valid/rule_path_only.toml")?
+        assert c.rules.len() == 1
+        port_assert_rule(c.rules[0], "python-files-only", "Python Files", "", ".py", 0.0, 0, [], [])
+        assert c.rules[0].path.is_some()
+    }
+}
+
+test "translate rule regex escaped character group" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_RULE_REGEX_ESCAPED_CHARACTER_GROUP_TOML, "../testdata/config/valid/rule_regex_escaped_character_group.toml")?
+        port_assert_rule(c.rules[0], "pypi-upload-token", "PyPI upload token", r#"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,1000}"#, "", 0.0, 0, [], ["key", "pypi"])
+    }
+}
+
+test "translate rule entropy group" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_RULE_ENTROPY_GROUP_TOML, "../testdata/config/valid/rule_entropy_group.toml")?
+        port_assert_rule(c.rules[0], "discord-api-key", "Discord API key", r#"(?i)(discord[a-z0-9_ .\-,]{0,25})(=|>|:=|\|\|:|<=|=>|:).{0,5}['\"]([a-h0-9]{64})['\"]"#, "", 3.5, 3, [], [])
+    }
+}
+
+test "translate invalid rule messages" {
+    provide { std.sys.MemFs } {
+        assert port_load_error(INVALID_RULE_MISSING_ID_TOML, "../testdata/config/invalid/rule_missing_id.toml") == r#"rule |id| is missing or empty, description: Discord API key, regex: (?i)(discord[a-z0-9_ .\-,]{0,25})(=|>|:=|\|\|:|<=|=>|:).{0,5}['\"]([a-h0-9]{64})['\"]"#
+        assert port_load_error(INVALID_RULE_NO_REGEX_OR_PATH_TOML, "../testdata/config/invalid/rule_no_regex_or_path.toml") == "discord-api-key: both |regex| and |path| are empty, this rule will have no effect"
+        assert port_load_error(INVALID_RULE_BAD_ENTROPY_GROUP_TOML, "../testdata/config/invalid/rule_bad_entropy_group.toml") == "discord-api-key: invalid regex secret group 5, max regex secret group 3"
+    }
+}
+
+test "translate global allowlist old compat" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_ALLOWLIST_GLOBAL_OLD_COMPAT_TOML, "../testdata/config/valid/allowlist_global_old_compat.toml")?
+        assert c.rules.len() == 0
+        assert c.allowlists.len() == 1
+        port_assert_strings(c.allowlists[0].stopwords, ["0989c462-69c9-49fa-b7d2-30dc5c576a97"])
+    }
+}
+
+test "translate global allowlist multiple" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_ALLOWLIST_GLOBAL_MULTIPLE_TOML, "../testdata/config/valid/allowlist_global_multiple.toml")?
+        assert c.rules.len() == 1
+        port_assert_rule(c.rules[0], "test", "", r#"token = "(.+)""#, "", 0.0, 0, [], [])
+        assert c.allowlists.len() == 2
+        assert c.allowlists[0].condition == .Or
+        port_assert_strings(c.allowlists[0].regexes, ["^changeit$"])
+        assert c.allowlists[1].condition == .And
+        port_assert_strings(c.allowlists[1].paths, ["^node_modules/.*"])
+        port_assert_strings(c.allowlists[1].stopwords, ["mock"])
+    }
+}
+
+test "translate global allowlist target rules" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_ALLOWLIST_GLOBAL_TARGET_RULES_TOML, "../testdata/config/valid/allowlist_global_target_rules.toml")?
+        assert c.allowlists.len() == 1
+        port_assert_strings(c.allowlists[0].regexes, [".*fake.*"])
+        let app = port_rule_by_id(c, "github-app-token")
+        let oauth = port_rule_by_id(c, "github-oauth")
+        let pat = port_rule_by_id(c, "github-pat")
+        assert app.allowlists.len() == 1
+        assert pat.allowlists.len() == 1
+        assert oauth.allowlists.len() == 0
+        port_assert_strings(app.allowlists[0].paths, [r#"(?:^|/)@octokit/auth-token/README\.md$"#])
+    }
+}
+
+test "translate global allowlist regex" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_ALLOWLIST_GLOBAL_REGEX_TOML, "../testdata/config/valid/allowlist_global_regex.toml")?
+        assert c.allowlists.len() == 1
+        assert c.allowlists[0].condition == .Or
+        port_assert_strings(c.allowlists[0].regexes, ["AKIALALEM.L33243OLIA"])
+    }
+}
+
+test "translate invalid global allowlist messages" {
+    provide { std.sys.MemFs } {
+        assert port_load_error(INVALID_ALLOWLIST_GLOBAL_EMPTY_TOML, "../testdata/config/invalid/allowlist_global_empty.toml") == "[[allowlists]] must contain at least one check for: commits, paths, regexes, or stopwords"
+        assert port_load_error(INVALID_ALLOWLIST_GLOBAL_OLD_AND_NEW_TOML, "../testdata/config/invalid/allowlist_global_old_and_new.toml") == "[allowlist] is deprecated, it cannot be used alongside [[allowlists]]"
+        assert port_load_error(INVALID_ALLOWLIST_GLOBAL_TARGET_RULE_ID_TOML, "../testdata/config/invalid/allowlist_global_target_rule_id.toml") == "[[allowlists]] target rule ID 'github-pat' does not exist"
+        assert port_load_error(INVALID_ALLOWLIST_GLOBAL_REGEXTARGET_TOML, "../testdata/config/invalid/allowlist_global_regextarget.toml") == "[[allowlists]] unknown allowlist |regexTarget| 'mtach' (expected 'match', 'line')"
+    }
+}
+
+test "translate rule allowlist old compat" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_ALLOWLIST_RULE_OLD_COMPAT_TOML, "../testdata/config/valid/allowlist_rule_old_compat.toml")?
+        let r = port_rule_by_id(c, "example")
+        assert r.allowlists.len() == 1
+        assert r.allowlists[0].condition == .Or
+        port_assert_strings(r.allowlists[0].regexes, ["123"])
+    }
+}
+
+test "translate rule allowlist fixtures" {
+    provide { std.sys.MemFs } {
+        let cr = port_load_fixture(VALID_ALLOWLIST_RULE_REGEX_TOML, "../testdata/config/valid/allowlist_rule_regex.toml")?
+        assert cr.title == "simple config with allowlist for aws"
+        let rr = port_rule_by_id(cr, "aws-access-key")
+        port_assert_rule(rr, "aws-access-key", "AWS Access Key", "(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}", "", 0.0, 0, [], ["key", "AWS"])
+        port_assert_strings(rr.allowlists[0].regexes, ["AKIALALEMEL33243OLIA"])
+
+        let cc = port_load_fixture(VALID_ALLOWLIST_RULE_COMMIT_TOML, "../testdata/config/valid/allowlist_rule_commit.toml")?
+        let rc = port_rule_by_id(cc, "aws-access-key")
+        assert rc.allowlists[0].commits.contains("allowthiscommit")
+
+        let cp = port_load_fixture(VALID_ALLOWLIST_RULE_PATH_TOML, "../testdata/config/valid/allowlist_rule_path.toml")?
+        let rp = port_rule_by_id(cp, "aws-access-key")
+        port_assert_strings(rp.allowlists[0].paths, [".go"])
+    }
+}
+
+test "translate invalid rule allowlist messages" {
+    provide { std.sys.MemFs } {
+        assert port_load_error(INVALID_ALLOWLIST_RULE_EMPTY_TOML, "../testdata/config/invalid/allowlist_rule_empty.toml") == "example: [[rules.allowlists]] must contain at least one check for: commits, paths, regexes, or stopwords"
+        assert port_load_error(INVALID_ALLOWLIST_RULE_OLD_AND_NEW_TOML, "../testdata/config/invalid/allowlist_rule_old_and_new.toml") == "example: [rules.allowlist] is deprecated, it cannot be used alongside [[rules.allowlist]]"
+        assert port_load_error(INVALID_ALLOWLIST_RULE_REGEXTARGET_TOML, "../testdata/config/invalid/allowlist_rule_regextarget.toml") == "example: [[rules.allowlists]] unknown allowlist |regexTarget| 'mtach' (expected 'match', 'line')"
+    }
+}
+
+test "extend drops targeted allowlists declared in the extended config" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("base.toml", r##"
+[[rules]]
+id = "aws"
+regex = '''AKIA[0-9A-Z]{16}'''
+
+[[allowlists]]
+targetRules = ["aws"]
+regexes = ['''AKIA''']
+"##)?
+        std.sys.write_text("outer.toml", r##"
+[extend]
+path = "base.toml"
+"##)?
+        let c = load_file("outer.toml")?
+        assert c.rules.len() == 1
+        assert c.rules[0].id == "aws"
+        assert c.rules[0].allowlists.len() == 0
+    }
+}
+
+test "required ids are validated in each extended config before merging" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("base_required.toml", r##"
+[[rules]]
+id = "primary"
+regex = '''primary-secret'''
+[[rules.required]]
+id = "aux"
+"##)?
+        std.sys.write_text("outer_required.toml", r##"
+[extend]
+path = "base_required.toml"
+
+[[rules]]
+id = "aux"
+regex = '''aux-secret'''
+"##)?
+        let r = try load_file("outer_required.toml")
+        assert r is .Err(_)
+        if r is .Err(e) {
+            assert e.msg == "failed to load extended config, err: primary: [[rules.required]] rule ID 'aux' does not exist"
+        }
+    }
+}
+
+test "required target disabled while extending still loads" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("base_required_pair.toml", r##"
+[[rules]]
+id = "primary"
+regex = '''primary-secret'''
+[[rules.required]]
+id = "aux"
+
+[[rules]]
+id = "aux"
+regex = '''aux-secret'''
+"##)?
+        std.sys.write_text("outer_required_disabled.toml", r##"
+[extend]
+path = "base_required_pair.toml"
+disabledRules = ["aux"]
+"##)?
+        let c = load_file("outer_required_disabled.toml")?
+        assert c.rules.len() == 1
+        assert c.rules[0].id == "primary"
+    }
+}
+
+test "translate extend chains to gitleaks depth" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_EXTEND_TOML, "../testdata/config/valid/extend.toml")?
+        assert c.rules.len() == 3
+        port_assert_rule(port_rule_by_id(c, "aws-access-key"), "aws-access-key", "AWS Access Key", "(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}", "", 0.0, 0, [], ["key", "AWS"])
+        port_assert_rule(port_rule_by_id(c, "aws-secret-key"), "aws-secret-key", "AWS Secret Key", r#"(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}"#, "", 0.0, 0, [], ["key", "AWS"])
+        port_assert_rule(port_rule_by_id(c, "aws-secret-key-again"), "aws-secret-key-again", "AWS Secret Key", r#"(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}"#, "", 0.0, 0, [], ["key", "AWS"])
+        assert c.rule_index("aws-secret-key-again-again").is_none()
+    }
+}
+
+test "translate extend disabled" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_EXTEND_DISABLED_TOML, "../testdata/config/valid/extend_disabled.toml")?
+        assert c.title == "gitleaks extend disable"
+        assert c.rules.len() == 2
+        assert c.rule_index("custom-rule1").is_none()
+        port_assert_rule(port_rule_by_id(c, "aws-secret-key"), "aws-secret-key", "", r#"(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}"#, "", 0.0, 0, [], ["key", "AWS"])
+        port_assert_rule(port_rule_by_id(c, "pypi-upload-token"), "pypi-upload-token", "", r#"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,1000}"#, "", 0.0, 0, [], [])
+    }
+}
+
+test "translate extend rule no regexpath inherits base and appends allowlist" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_EXTEND_RULE_NO_REGEXPATH_TOML, "../testdata/config/valid/extend_rule_no_regexpath.toml")?
+        assert c.rules.len() == 1
+        let r = port_rule_by_id(c, "aws-secret-key-again-again")
+        port_assert_rule(r, "aws-secret-key-again-again", "AWS Secret Key", r#"(?i)aws_(.{0,20})?=?.[\'\"0-9a-zA-Z\/+]{40}"#, "", 0.0, 0, [], ["key", "AWS"])
+        assert r.allowlists.len() == 1
+        assert r.allowlists[0].description == "False positive. Keys used for colors match the rule, and should be excluded."
+        port_assert_strings(r.allowlists[0].paths, ["something.py"])
+    }
+}
+
+test "translate extend overrides scalar rule fields" {
+    provide { std.sys.MemFs } {
+        let cd = port_load_fixture(VALID_EXTEND_RULE_OVERRIDE_DESCRIPTION_TOML, "../testdata/config/valid/extend_rule_override_description.toml")?
+        let rd = port_rule_by_id(cd, "aws-access-key")
+        assert rd.description == "Puppy Doggy"
+        assert rd.regex_source == "(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}"
+
+        let cp = port_load_fixture(VALID_EXTEND_RULE_OVERRIDE_PATH_TOML, "../testdata/config/valid/extend_rule_override_path.toml")?
+        let rp = port_rule_by_id(cp, "aws-access-key")
+        assert rp.path_source == "(?:puppy)"
+        assert rp.regex_source == "(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}"
+
+        let cx = port_load_fixture(VALID_EXTEND_RULE_OVERRIDE_REGEX_TOML, "../testdata/config/valid/extend_rule_override_regex.toml")?
+        assert port_rule_by_id(cx, "aws-access-key").regex_source == "(?:a)"
+
+        let cs = port_load_fixture(VALID_EXTEND_RULE_OVERRIDE_SECRET_GROUP_TOML, "../testdata/config/valid/extend_rule_override_secret_group.toml")?
+        let rs = port_rule_by_id(cs, "aws-access-key")
+        assert rs.regex_source == "(a)(a)"
+        assert rs.secret_group == 2
+
+        let ce = port_load_fixture(VALID_EXTEND_RULE_OVERRIDE_ENTROPY_TOML, "../testdata/config/valid/extend_rule_override_entropy.toml")?
+        assert port_rule_by_id(ce, "aws-access-key").entropy == 999.0
+    }
+}
+
+test "translate extend appends keywords and tags" {
+    provide { std.sys.MemFs } {
+        let ck = port_load_fixture(VALID_EXTEND_RULE_OVERRIDE_KEYWORDS_TOML, "../testdata/config/valid/extend_rule_override_keywords.toml")?
+        port_assert_strings(port_rule_by_id(ck, "aws-access-key").keywords, ["puppy"])
+        let ct = port_load_fixture(VALID_EXTEND_RULE_OVERRIDE_TAGS_TOML, "../testdata/config/valid/extend_rule_override_tags.toml")?
+        port_assert_strings(port_rule_by_id(ct, "aws-access-key").tags, ["key", "AWS", "puppy"])
+    }
+}
+
+test "translate extend appends allowlists or" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_EXTEND_RULE_ALLOWLIST_OR_TOML, "../testdata/config/valid/extend_rule_allowlist_or.toml")?
+        let r = port_rule_by_id(c, "aws-secret-key-again-again")
+        assert r.allowlists.len() == 2
+        assert r.allowlists[0].condition == .Or
+        port_assert_strings(r.allowlists[0].stopwords, ["fake"])
+        let a = r.allowlists[1]
+        assert a.condition == .Or
+        assert a.commits.contains("abcdefg1")
+        port_assert_strings(a.paths, [r#"ignore\.xaml"#])
+        port_assert_strings(a.regexes, ["foo.+bar"])
+        assert a.regex_target == .Line
+        port_assert_strings(a.stopwords, ["example"])
+    }
+}
+
+test "translate extend appends allowlists and" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_EXTEND_RULE_ALLOWLIST_AND_TOML, "../testdata/config/valid/extend_rule_allowlist_and.toml")?
+        let r = port_rule_by_id(c, "aws-secret-key-again-again")
+        assert r.allowlists.len() == 2
+        let a = r.allowlists[1]
+        assert a.condition == .And
+        assert a.commits.contains("abcdefg1")
+        port_assert_strings(a.paths, [r#"ignore\.xaml"#])
+        port_assert_strings(a.regexes, ["foo.+bar"])
+        assert a.regex_target == .Line
+        port_assert_strings(a.stopwords, ["example"])
+    }
+}
+
+test "translate invalid extend ruleid" {
+    provide { std.sys.MemFs } {
+        assert port_load_error(INVALID_EXTEND_INVALID_RULEID_TOML, "../testdata/config/invalid/extend_invalid_ruleid.toml") == "rule |id| is missing or empty"
+    }
+}
+
+test "extended rule keywords are downcased" {
+    provide { std.sys.MemFs } {
+        let c = port_load_fixture(VALID_EXTEND_BASE_RULE_INCLUDING_KEYWORDS_WITH_ATTRIBUTE_TOML, "../testdata/config/valid/extend_base_rule_including_keywords_with_attribute.toml")?
+        assert c.keywords().contains("aws")
+    }
+}
+
+test "extended new keyword-only rule is invalid in an independent load" {
+    // Upstream's second keyword subtest accidentally passes because gitleaks' global extendDepth
+    // is left nonzero by the first subtest, so validation is skipped. bleak's loader is stateless
+    // and validates this independent configuration instead.
+    provide { std.sys.MemFs } {
+        assert port_load_error(VALID_EXTEND_RULE_NEW_TOML, "../testdata/config/valid/extend_rule_new.toml") == "aws-rule-that-is-not-in-base: both |regex| and |path| are empty, this rule will have no effect"
+    }
+}
+
+test "extend path missing reports gitleaks style error" {
+    provide { std.sys.MemFs } {
+        let msg = port_load_error(INVALID_EXTEND_INVALID_BASE_TOML, "../testdata/config/invalid/extend_invalid_base.toml")
+        assert msg.contains("failed to load extended config")
+    }
+}

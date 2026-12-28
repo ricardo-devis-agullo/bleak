@@ -1,0 +1,167 @@
+namespace bleak.cli
+
+/// The command line, with gitleaks' flags and defaults.
+pub struct Args {
+    /// `dir`, `git`, `stdin`, `version` or `help`.
+    pub command: str = "help"
+    pub source: str = "."
+    pub config: str = ""
+    pub exit_code: u8 = 1
+    pub report_path: str = ""
+    pub report_format: str = ""
+    pub report_template: str = ""
+    pub baseline_path: str = ""
+    pub log_level: str = "info"
+    pub verbose: bool = false
+    pub no_color: bool = false
+    pub max_target_megabytes: u64 = 0
+    pub ignore_gitleaks_allow: bool = false
+    pub redact: u64 = 0
+    pub no_banner: bool = false
+    pub enable_rules: Vec<str> = []
+    pub gitleaks_ignore_path: str = "."
+    pub max_decode_depth: u64 = 5
+    pub max_archive_depth: u64 = 0
+    pub timeout: u64 = 0
+    pub follow_symlinks: bool = false
+    pub log_opts: str = ""
+    pub staged: bool = false
+    pub pre_commit: bool = false
+    pub platform: str = ""
+    pub label: str = ""
+}
+
+/// A command line gitleaks would refuse.
+@derive(std.Eq, std.Show)
+pub struct UsageError {
+    pub msg: str
+}
+
+priv fn bool_flag(name: str) -> bool {
+    name == "verbose" || name == "v" || name == "no-color" || name == "ignore-gitleaks-allow" || name == "no-banner"
+        || name == "follow-symlinks" || name == "staged" || name == "pre-commit"
+        || name == "no-git" || name == "help" || name == "h"
+}
+
+/// Parse `argv` (without the program name) the way gitleaks' cobra flags read it: `--name value`,
+/// `--name=value`, `-x value`, bool flags without a value, and `--redact` alone meaning 100.
+pub fn parse_args(argv: Vec<str>) -> Args fails { UsageError } {
+    let a = Args {}
+    let positionals: Vec<str> = []
+    let i: u64 = 0
+    let no_git = false
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "--" {
+            while i < argv.len() {
+                positionals.push(argv[i].clone())
+                i += 1
+            }
+            break
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            positionals.push(arg)
+            continue
+        }
+        let body: view str = if arg.starts_with("--") { arg[2..] } else { arg[1..] }
+        let name = body.to_owned()
+        let value: Option<str> = .None
+        if (try body.find("=")) is .Ok(eq) {
+            let n: view str = body[0..eq]
+            let v: view str = body[eq + 1..]
+            name = n.to_owned()
+            value = .Some(v.to_owned())
+        }
+        if name == "redact" {
+            a.redact = match value {
+                .Some(v) => parse_u64(name, v)?,
+                .None => 100,
+            }
+            continue
+        }
+        if bool_flag(name) {
+            let on = match value {
+                .Some(v) => v == "true" || v == "1",
+                .None => true,
+            }
+            if name == "verbose" || name == "v" { a.verbose = on }
+            else if name == "no-color" { a.no_color = on }
+            else if name == "ignore-gitleaks-allow" { a.ignore_gitleaks_allow = on }
+            else if name == "no-banner" { a.no_banner = on }
+            else if name == "follow-symlinks" { a.follow_symlinks = on }
+            else if name == "staged" { a.staged = on }
+            else if name == "pre-commit" { a.pre_commit = on }
+            else if name == "no-git" { no_git = on }
+            else { a.command = "help" }
+            continue
+        }
+        let v = match value {
+            .Some(v) => v,
+            .None => {
+                if i >= argv.len() {
+                    fail UsageError { msg: "flag needs an argument: --$name" }
+                }
+                i += 1
+                argv[i - 1].clone()
+            }
+        }
+        if name == "config" || name == "c" { a.config = v }
+        else if name == "exit-code" { a.exit_code = (parse_u64(name, v)? % 256).to_u8() }
+        else if name == "report-path" || name == "r" { a.report_path = v }
+        else if name == "report-format" || name == "f" { a.report_format = v }
+        else if name == "report-template" { a.report_template = v }
+        else if name == "baseline-path" || name == "b" { a.baseline_path = v }
+        else if name == "log-level" || name == "l" { a.log_level = v }
+        else if name == "max-target-megabytes" { a.max_target_megabytes = parse_u64(name, v)? }
+        else if name == "enable-rule" {
+            for r in v.split(",") {
+                if !r.trim().is_empty() { a.enable_rules.push(r.trim()) }
+            }
+        }
+        else if name == "gitleaks-ignore-path" || name == "i" { a.gitleaks_ignore_path = v }
+        else if name == "max-decode-depth" { a.max_decode_depth = parse_u64(name, v)? }
+        else if name == "max-archive-depth" { a.max_archive_depth = parse_u64(name, v)? }
+        else if name == "timeout" { a.timeout = parse_u64(name, v)? }
+        else if name == "log-opts" { a.log_opts = v }
+        else if name == "platform" { a.platform = v }
+        else if name == "source" || name == "s" { a.source = v }
+        else if name == "label" { a.label = v }
+        else if name == "diagnostics" || name == "diagnostics-dir" {}
+        else { fail UsageError { msg: "unknown flag: --$name" } }
+    }
+    if positionals.len() > 0 {
+        let cmd = positionals[0].clone()
+        a.command = if cmd == "files" || cmd == "directory" { "dir" }
+            else if cmd == "detect" { if no_git { "dir" } else { "git" } }
+            else if cmd == "protect" { "protect" }
+            else { cmd }
+        if positionals.len() > 1 {
+            a.source = positionals[1].clone()
+        }
+        if positionals.len() > 2 {
+            fail UsageError { msg: "accepts at most 1 arg(s), received ${positionals.len() - 1}" }
+        }
+    }
+    if !a.report_template.is_empty() && a.report_format.is_empty() {
+        a.report_format = "template"
+    }
+    a
+}
+
+priv fn parse_u64(name: str, v: str) -> u64 fails { UsageError } {
+    std.num.parse_u64(v) catch { _ => fail UsageError { msg: "invalid argument \"$v\" for \"--$name\" flag" } }
+}
+
+test "flags parse like gitleaks" {
+    let a = parse_args(["dir", "src", "-f", "json", "--report-path=-", "--redact", "-v", "--exit-code", "0", "--enable-rule", "a,b"])?
+    assert a.command == "dir" && a.source == "src"
+    assert a.report_format == "json" && a.report_path == "-"
+    assert a.redact == 100 && a.verbose && a.exit_code == 0
+    assert a.enable_rules.len() == 2
+    let b = parse_args(["git", "--redact=20", "--log-opts", "--all", "--max-decode-depth", "0"])?
+    assert b.command == "git" && b.redact == 20 && b.log_opts == "--all" && b.max_decode_depth == 0
+    let c = parse_args(["detect", "--no-git", "--source", "x"])?
+    assert c.command == "dir" && c.source == "x"
+    assert (try parse_args(["dir", "--bogus"])).is_err()
+}

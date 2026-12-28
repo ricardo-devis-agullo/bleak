@@ -1,0 +1,411 @@
+namespace bleak.config
+
+priv const MAX_EXTEND_DEPTH: u64 = 2
+
+/// The embedded default configuration.
+pub fn load_default() -> Config fails { ConfigError } {
+    let pre = Precompiled.defaults()
+    let c = translate_text(pre, DEFAULT_CONFIG, "", MAX_EXTEND_DEPTH)?
+    finish(move c)?
+}
+
+/// Load the configuration in `text`, read from `path` (empty for none), following `[extend]`.
+pub fn load_text(text: str, path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let pre = Precompiled.defaults()
+    let c = translate_text_fs(pre, text, path, 0)?
+    finish(move c)?
+}
+
+/// Read and load the configuration file at `path`.
+pub fn load_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ConfigError { msg: "unable to load gitleaks config from $path" } }
+    load_text(text, path)?
+}
+
+/// A rule-and-allowlist set without the file-system-dependent parts, plus the targeted allowlists.
+priv struct Partial {
+    priv config: Config
+    priv targeted: Vec<(str, Allowlist)>
+}
+
+priv fn translate_text(pre: Precompiled, text: str, path: str, depth: u64) -> Partial fails { ConfigError } {
+    let doc = toml.parse(text) catch { e => fail ConfigError { msg: "failed to parse config: ${e.msg} (line ${e.line})" } }
+    let p = translate(pre, doc, path)?
+    if p.config.extend.use_default && depth < MAX_EXTEND_DEPTH {
+        if !p.config.extend.path.is_empty() {
+            fail ConfigError { msg: "unable to load config due to extend.path and extend.useDefault being set" }
+        }
+        let base = translate_text(pre, DEFAULT_CONFIG, "", depth + 1) catch {
+            e => fail ConfigError { msg: "failed to load extended default config, err: ${e.msg}" }
+        }
+        extend(mut p, move base)
+    }
+    p
+}
+
+priv fn translate_text_fs(pre: Precompiled, text: str, path: str, depth: u64) -> Partial needs { std.sys.Fs } fails { ConfigError } {
+    let doc = toml.parse(text) catch { e => fail ConfigError { msg: "failed to parse config: ${e.msg} (line ${e.line})" } }
+    let p = translate(pre, doc, path)?
+    if depth < MAX_EXTEND_DEPTH {
+        if !p.config.extend.path.is_empty() && p.config.extend.use_default {
+            fail ConfigError { msg: "unable to load config due to extend.path and extend.useDefault being set" }
+        }
+        if p.config.extend.use_default {
+            let base = translate_text(pre, DEFAULT_CONFIG, "", depth + 1) catch {
+                e => fail ConfigError { msg: "failed to load extended default config, err: ${e.msg}" }
+            }
+            extend(mut p, move base)
+        } else if !p.config.extend.path.is_empty() {
+            let ext_path = p.config.extend.path.clone()
+            let ext_text = std.sys.Fs.read_text(ext_path) catch {
+                _ => fail ConfigError { msg: "failed to load extended config, err: open $ext_path: no such file or directory" }
+            }
+            let base = translate_text_fs(pre, ext_text, ext_path, depth + 1) catch {
+                e => fail ConfigError { msg: "failed to load extended config, err: ${e.msg}" }
+            }
+            extend(mut p, move base)
+        }
+    }
+    p
+}
+
+/// Validate rules and attach targeted allowlists; only for the outermost configuration.
+priv fn finish(move p: Partial) -> Config fails { ConfigError } {
+    let Partial { config: c, targeted } = p
+    for i in 0..c.rules.len() {
+        validate_rule(c.rules[i])?
+    }
+    for t in move targeted {
+        let (id, a) = t
+        let .Some(ix) = c.rule_index(id) else { fail ConfigError { msg: "[[allowlists]] target rule ID '$id' does not exist" } }
+        c.rules[ix].allowlists.push(move a)
+    }
+    for i in 0..c.rules.len() {
+        let req: Vec<Required> = []
+        for j in 0..c.rules[i].required_ids.len() {
+            let rid = c.rules[i].required_ids[j].clone()
+            let ix = c.rule_index(rid) ?? c.rules.len()
+            req.push(Required { rule_index: ix, within_lines: c.rules[i].required[j].within_lines, within_columns: c.rules[i].required[j].within_columns })
+        }
+        c.rules[i].required = req
+    }
+    c
+}
+
+priv fn validate_rule(r: Rule) fails { ConfigError } {
+    if r.id.trim().is_empty() {
+        let ctx = ""
+        if !r.description.is_empty() { ctx.push(", description: ${r.description}") }
+        if !r.regex_source.is_empty() { ctx.push(", regex: ${r.regex_source}") }
+        if !r.path_source.is_empty() { ctx.push(", path: ${r.path_source}") }
+        fail ConfigError { msg: "rule |id| is missing or empty$ctx" }
+    }
+    if r.regex.is_none() && r.path.is_none() {
+        fail ConfigError { msg: "${r.id}: both |regex| and |path| are empty, this rule will have no effect" }
+    }
+    if r.regex.is_some() {
+        let groups = capture_groups(r.regex_source)
+        if r.secret_group > groups {
+            fail ConfigError { msg: "${r.id}: invalid regex secret group ${r.secret_group}, max regex secret group $groups" }
+        }
+    }
+}
+
+/// The number of capture groups in `pattern` (Go's `NumSubexp`): unescaped `(` outside classes
+/// that do not start `(?`, plus named groups `(?P<..>` and `(?<..>`.
+pub fn capture_groups(pattern: str) -> u64 {
+    let b: [u8] = pattern
+    let n: u64 = 0
+    let i: u64 = 0
+    let in_class = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == ']' { in_class = false }
+        } else if c == '[' {
+            in_class = true
+            if i + 1 < b.len() && b[i + 1] == '^' { i += 1 }
+            if i + 1 < b.len() && b[i + 1] == ']' { i += 1 }
+        } else if c == '(' {
+            if i + 1 < b.len() && b[i + 1] == '?' {
+                if i + 2 < b.len() && (b[i + 2] == 'P' || (b[i + 2] == '<' && i + 3 < b.len() && b[i + 3] != '=' && b[i + 3] != '!')) {
+                    n += 1
+                }
+            } else {
+                n += 1
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+test "capture groups count like Go" {
+    assert capture_groups("(a)(?:b)(?P<n>c)[(]\\(") == 2
+    assert capture_groups("[[:alnum:]](x)") == 1
+    assert capture_groups("[]()](y)") == 1
+}
+
+/// Merge `base` (the extended configuration) under `p`, as gitleaks' `Config.extend` does.
+priv fn extend(mut p: Partial, move base: Partial) {
+    let disabled: Set<str> = []
+    for id in p.config.extend.disabled_rules {
+        disabled.insert(id.clone())
+    }
+    for r in move base.config.rules {
+        if disabled.contains(r.id) {
+            continue
+        }
+        let base_rule = r
+        if p.config.rule_index(base_rule.id) is .Some(ix) {
+            let cur = std.mem.replace(mut p.config.rules[ix], Rule { id: "" })
+            if !cur.description.is_empty() { base_rule.description = cur.description }
+            if cur.entropy != 0.0 { base_rule.entropy = cur.entropy }
+            if cur.secret_group != 0 { base_rule.secret_group = cur.secret_group }
+            if cur.regex.is_some() {
+                base_rule.regex = cur.regex
+                base_rule.regex_source = cur.regex_source
+                base_rule.core = cur.core
+                base_rule.core_prefix = cur.core_prefix
+            }
+            if cur.path.is_some() {
+                base_rule.path = cur.path
+                base_rule.path_source = cur.path_source
+            }
+            base_rule.tags.append_move(move cur.tags)
+            base_rule.keywords.append_move(move cur.keywords)
+            base_rule.allowlists.append_move(move cur.allowlists)
+            p.config.rules[ix] = base_rule
+        } else {
+            p.config.rules.push(move base_rule)
+        }
+    }
+    p.config.allowlists.append_move(move base.config.allowlists)
+    p.config.rules.sort_by { a, b => a.id.cmp(b.id) }
+}
+
+/// Translate one parsed document, without following `[extend]`.
+priv fn translate(pre: Precompiled, doc: toml.Value, path: str) -> Partial fails { ConfigError } {
+    let c = Config { path: path.clone() }
+    c.title = str_field(doc, "title")
+    c.description = str_field(doc, "description")
+    c.min_version = str_field(doc, "minversion")
+    if field(doc, "extend") is .Some(ext) {
+        c.extend = Extend {
+            path: str_field(ext, "path"),
+            url: str_field(ext, "url"),
+            use_default: bool_field(ext, "usedefault"),
+            disabled_rules: str_list(ext, "disabledrules"),
+        }
+    }
+    let seen: Set<str> = []
+    for rv in array_field(doc, "rules") {
+        let r = translate_rule(pre, rv)?
+        if seen.insert(r.id.clone()) {
+            c.rules.push(move r)
+        } else if c.rule_index(r.id) is .Some(ix) {
+            c.rules[ix] = r
+        }
+    }
+    for i in 0..c.rules.len() {
+        for rid in c.rules[i].required_ids {
+            if c.rule_index(rid).is_none() {
+                fail ConfigError { msg: "${c.rules[i].id}: [[rules.required]] rule ID '$rid' does not exist" }
+            }
+        }
+    }
+    let targeted: Vec<(str, Allowlist)> = []
+    let old = field(doc, "allowlist")
+    let lists = array_field(doc, "allowlists")
+    if old.is_some() && lists.len() > 0 {
+        fail ConfigError { msg: "[allowlist] is deprecated, it cannot be used alongside [[allowlists]]" }
+    }
+    if old is .Some(a) {
+        lists.push(a)
+    }
+    for av in lists {
+        let a = translate_allowlist(pre, av) catch { e => fail ConfigError { msg: "[[allowlists]] ${e.msg}" } }
+        let targets = str_list(av, "targetrules")
+        if targets.len() > 0 {
+            for t in targets {
+                targeted.push((t.clone(), clone_allowlist(pre, a)?))
+            }
+        } else {
+            c.allowlists.push(move a)
+        }
+    }
+    Partial { config: c, targeted }
+}
+
+priv fn clone_allowlist(pre: Precompiled, a: Allowlist) -> Allowlist fails { ConfigError } {
+    let out = Allowlist {
+        description: a.description.clone(),
+        condition: a.condition,
+        regex_target: a.regex_target,
+        paths: a.paths.clone(),
+        regexes: a.regexes.clone(),
+        stopwords: a.stopwords.clone(),
+    }
+    for c in a.commits.items_view() {
+        out.commits.insert(c.clone())
+    }
+    out.path_matchers = compile_any(pre, out.paths)?
+    out.regex_matchers = compile_any(pre, out.regexes)?
+    out
+}
+
+priv fn translate_rule(pre: Precompiled, rv: toml.Value) -> Rule fails { ConfigError } {
+    let id = str_field(rv, "id")
+    let r = Rule { id: id.clone() }
+    r.description = str_field(rv, "description")
+    r.regex_source = str_field(rv, "regex")
+    r.path_source = str_field(rv, "path")
+    if !r.regex_source.is_empty() {
+        r.regex = .Some(pre.compile(r.regex_source)?)
+        set_core(pre, mut r)
+    }
+    if !r.path_source.is_empty() { r.path = .Some(pre.compile(r.path_source)?) }
+    r.secret_group = int_field(rv, "secretgroup").to_u64()
+    r.entropy = float_field(rv, "entropy")
+    for k in str_list(rv, "keywords") {
+        r.keywords.push(ascii_lower(k))
+    }
+    r.tags = str_list(rv, "tags")
+    r.skip_report = bool_field(rv, "skipreport")
+    r.is_generic = ascii_lower(id).contains("generic")
+    let old = field(rv, "allowlist")
+    let lists = array_field(rv, "allowlists")
+    if old.is_some() && lists.len() > 0 {
+        fail ConfigError { msg: "$id: [rules.allowlist] is deprecated, it cannot be used alongside [[rules.allowlist]]" }
+    }
+    if old is .Some(a) {
+        lists.push(a)
+    }
+    for av in lists {
+        let a = translate_allowlist(pre, av) catch { e => fail ConfigError { msg: "$id: [[rules.allowlists]] ${e.msg}" } }
+        r.allowlists.push(move a)
+    }
+    for q in array_field(rv, "required") {
+        let qid = str_field(q, "id")
+        if qid.is_empty() {
+            fail ConfigError { msg: "$id: [[rules.required]] rule ID is empty" }
+        }
+        let wl = if field(q, "withinlines").is_some() { int_field(q, "withinlines") } else { -1 }
+        let wc = if field(q, "withincolumns").is_some() { int_field(q, "withincolumns") } else { -1 }
+        r.required_ids.push(qid)
+        r.required.push(Required { rule_index: 0, within_lines: wl, within_columns: wc })
+    }
+    r
+}
+
+/// Compile the core of a semi-generic rule, when it has one.
+priv fn set_core(pre: Precompiled, mut r: Rule) {
+    let .Some((src, n)) = split_semi_generic(r.regex_source) else { return }
+    let core = try pre.compile(src)
+    if core is .Ok(m) {
+        r.core = .Some(m)
+        r.core_prefix = n
+    }
+}
+
+priv fn translate_allowlist(pre: Precompiled, av: toml.Value) -> Allowlist fails { ConfigError } {
+    let a = Allowlist { description: str_field(av, "description") }
+    let cond = ascii_lower(str_field(av, "condition"))
+    a.condition = if cond == "and" || cond == "&&" {
+        .And
+    } else if cond.is_empty() || cond == "or" || cond == "||" {
+        .Or
+    } else {
+        fail ConfigError { msg: "unknown allowlist |condition| '${str_field(av, "condition")}' (expected 'and', 'or')" }
+    }
+    let target = str_field(av, "regextarget")
+    a.regex_target = if target.is_empty() || target == "secret" {
+        .Secret
+    } else if target == "match" {
+        .Match
+    } else if target == "line" {
+        .Line
+    } else {
+        fail ConfigError { msg: "unknown allowlist |regexTarget| '$target' (expected 'match', 'line')" }
+    }
+    for c in str_list(av, "commits") {
+        a.commits.insert(ascii_lower(c.trim()))
+    }
+    a.paths = str_list(av, "paths")
+    a.regexes = str_list(av, "regexes")
+    let seen: Set<str> = []
+    for w in str_list(av, "stopwords") {
+        let lw = ascii_lower(w)
+        if seen.insert(lw.clone()) {
+            a.stopwords.push(lw)
+        }
+    }
+    if a.commits.len() == 0 && a.paths.len() == 0 && a.regexes.len() == 0 && a.stopwords.len() == 0 {
+        fail ConfigError { msg: "must contain at least one check for: commits, paths, regexes, or stopwords" }
+    }
+    a.path_matchers = compile_any(pre, a.paths)?
+    a.regex_matchers = compile_any(pre, a.regexes)?
+    a
+}
+
+/// Viper reads keys case-insensitively; so do we.
+priv fn field(v: toml.Value, key: str) -> Option<toml.Value> {
+    let .Table(entries) = v else { return .None }
+    for e in entries {
+        if ascii_lower(e.key) == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn str_field(v: toml.Value, key: str) -> str {
+    match field(v, key) {
+        .Some(.Str(s)) => s,
+        _ => "",
+    }
+}
+
+priv fn bool_field(v: toml.Value, key: str) -> bool {
+    match field(v, key) {
+        .Some(.Bool(b)) => b,
+        _ => false,
+    }
+}
+
+priv fn int_field(v: toml.Value, key: str) -> i64 {
+    match field(v, key) {
+        .Some(.Int(n)) => n,
+        .Some(.Float(f)) => f.to_i64(),
+        _ => 0,
+    }
+}
+
+priv fn float_field(v: toml.Value, key: str) -> f64 {
+    match field(v, key) {
+        .Some(.Float(f)) => f,
+        .Some(.Int(n)) => n.to_f64(),
+        _ => 0.0,
+    }
+}
+
+priv fn array_field(v: toml.Value, key: str) -> Vec<toml.Value> {
+    match field(v, key) {
+        .Some(.Array(items)) => items,
+        _ => [],
+    }
+}
+
+priv fn str_list(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in array_field(v, key) {
+        if item is .Str(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}

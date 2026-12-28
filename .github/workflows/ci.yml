@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest, test: true }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true }
+          - { target: macos-arm64, runner: macos-latest, test: true }
+          - { target: windows-x64, runner: windows-latest, test: false }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: .github/actions-install-blood.sh
+      - name: Fetch packages
+        run: blood --version && blood pkg fetch
+      - name: Test
+        if: matrix.test
+        run: blood test
+      - name: Build
+        run: blood build bleak.main -o "bleak${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Smoke test
+        run: .github/smoke-test.sh "$PWD/bleak${{ runner.os == 'Windows' && '.exe' || '' }}"

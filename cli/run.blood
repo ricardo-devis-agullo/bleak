@@ -1,0 +1,452 @@
+namespace bleak.cli
+
+priv const USAGE: str = """
+    bleak scans code, files and git history for secrets, with gitleaks' rules and reports.
+
+    Usage:
+      bleak [command] [source] [flags]
+
+    Commands:
+      dir         scan directories or files for secrets (aliases: files, directory)
+      git         scan git repositories for secrets
+      stdin       detect secrets from stdin
+      version     display the version
+
+    Flags (as gitleaks):
+      -c, --config string             config file path
+          --exit-code int             exit code when leaks have been encountered (default 1)
+      -r, --report-path string        report file ("-" for stdout)
+      -f, --report-format string      json, csv, junit or sarif
+      -b, --baseline-path string      path to baseline with issues that can be ignored
+      -l, --log-level string          trace, debug, info, warn, error, fatal (default "info")
+      -v, --verbose                   show verbose output from scan
+          --max-target-megabytes int  files larger than this will be skipped
+          --ignore-gitleaks-allow     ignore gitleaks:allow comments
+          --redact uint[=100]         redact secrets from logs and stdout
+          --no-banner                 suppress banner
+          --enable-rule strings       only enable specific rules by id
+      -i, --gitleaks-ignore-path string  path to .gitleaksignore file or folder containing one (default ".")
+          --max-decode-depth int      allow recursive decoding up to this depth (default 5)
+          --follow-symlinks           scan files that are symlinks to other files (dir)
+          --log-opts string           git log options (git)
+          --staged                    scan staged changes (git --pre-commit)
+          --pre-commit                scan uncommitted changes (git)
+          --platform string           SCM platform for finding links (git)
+
+    """
+
+/// Log levels in gitleaks' order.
+priv fn level_rank(level: str) -> u64 {
+    let l = bleak.config.ascii_lower(level)
+    if l == "trace" { 0 } else if l == "debug" { 1 } else if l == "info" { 2 } else if l == "warn" { 3 }
+    else if l == "err" || l == "error" { 4 } else if l == "fatal" { 5 } else { 2 }
+}
+
+priv fn log(args: Args, level: u64, tag: str, msg: str) needs { std.sys.Stdio } {
+    if level >= level_rank(args.log_level) {
+        std.sys.Stdio.eprintln("$tag $msg")
+    }
+}
+
+/// Run a parsed command line and return the exit status.
+pub fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if args.command == "version" {
+        std.sys.Stdio.write_out("bleak ${bleak.VERSION} (gitleaks ${bleak.GITLEAKS_VERSION} compatible)\n") catch { _ => return 1 }
+        return 0
+    }
+    if args.command == "help" || (args.command != "dir" && args.command != "git" && args.command != "stdin" && args.command != "protect") {
+        if args.command != "help" {
+            std.sys.Stdio.eprintln("Error: unknown command \"${args.command}\" for \"bleak\"")
+        }
+        std.sys.Stdio.write_out(USAGE) catch { _ => return 1 }
+        return if args.command == "help" { 0 } else { 1 }
+    }
+    if !args.no_banner {
+        std.sys.Stdio.eprintln("\n    ○\n    │╲\n    │ ○  bleak\n    ○ ░\n    ░\n")
+    }
+    let start = std.perf.now_ns()
+    let source = if args.source.is_empty() { "." } else { args.source.clone() }
+    let cfg = load_config(args, source) catch {
+        e => {
+            log(args, 5, "FTL", "Failed to load config error=\"${e.msg}\"")
+            return 1
+        }
+    }
+    cfg.path = if args.config.is_empty() { std.path.join(source, ".gitleaks.toml") } else { args.config.clone() }
+    if args.enable_rules.len() > 0 {
+        log(args, 2, "INF", "Overriding enabled rules: ${std.text.join(args.enable_rules, ", ")}")
+        let kept: Vec<bleak.config.Rule> = []
+        for id in args.enable_rules {
+            let .Some(ix) = cfg.rule_index(id) else {
+                log(args, 5, "FTL", "Requested rule $id not found in rules")
+                return 1
+            }
+            kept.push(std.mem.replace(mut cfg.rules[ix], bleak.config.Rule { id: "" }))
+        }
+        cfg.rules = kept
+    }
+    let report_format = if args.report_path.is_empty() { "" } else { report_format(args) catch { e => {
+        log(args, 5, "FTL", e.msg)
+        return 1
+    } } }
+    let options = bleak.detect.Options {
+        redact: args.redact,
+        max_decode_depth: args.max_decode_depth,
+        max_target_megabytes: args.max_target_megabytes,
+        ignore_gitleaks_allow: args.ignore_gitleaks_allow,
+        baseline_path: args.baseline_path.clone(),
+    }
+    let d = bleak.detect.Detector.new(cfg, options)
+    let collector = bleak.report.Collector { redact: args.redact }
+    add_ignore_files(args, source, mut collector)
+    if !args.baseline_path.is_empty() {
+        collector.add_baseline_file(args.baseline_path) catch {
+            e => log(args, 4, "ERR", "Could not load baseline. The path must point of a gitleaks report generated using the default format: ${e.msg}")
+        }
+    }
+    let scanned = scan(args, d, source) catch {
+        e => {
+            log(args, 4, "ERR", e.msg)
+            return 1
+        }
+    }
+    let findings = scanned.findings
+    sort_findings(mut findings)
+    for f in move findings {
+        collector.add(move f)
+    }
+    if args.verbose {
+        for f in collector.findings {
+            print_finding(f)
+        }
+    }
+    if scanned.commits > 0 {
+        log(args, 2, "INF", "${scanned.commits} commits scanned.")
+    }
+    let elapsed = std.perf.now_ns() - start
+    log(args, 2, "INF", "scanned ~${scanned.bytes} bytes (${bytes_text(scanned.bytes)}) in ${duration_text(elapsed)}")
+    let n = collector.findings.len()
+    if n > 0 {
+        log(args, 3, "WRN", "leaks found: $n")
+    } else {
+        log(args, 2, "INF", "no leaks found")
+    }
+    if !report_format.is_empty() {
+        let out = std.bytes.Bytes.new()
+        bleak.report.write(report_format, collector.findings, d.config, mut out) catch {
+            e => {
+                log(args, 5, "FTL", "failed to write report error=\"${e.msg}\"")
+                return 1
+            }
+        }
+        if args.report_path == "-" {
+            std.sys.Stdio.write_out(out.view_of()) catch { _ => return 1 }
+        } else {
+            std.sys.Fs.write(args.report_path, std.bytes.Bytes.into_vec(move out)) catch {
+                _ => {
+                    log(args, 5, "FTL", "Report path is not writable: ${args.report_path}")
+                    return 1
+                }
+            }
+        }
+    }
+    if n > 0 { args.exit_code } else { 0 }
+}
+
+/// gitleaks' config precedence: `--config`, `GITLEAKS_CONFIG`, `GITLEAKS_CONFIG_TOML`,
+/// `<source>/.gitleaks.toml`, then the embedded default.
+priv fn load_config(args: Args, source: str) -> bleak.config.Config needs { std.sys.Fs, std.sys.Env } fails { bleak.config.ConfigError } {
+    if !args.config.is_empty() {
+        return bleak.config.load_file(args.config)?
+    }
+    if std.sys.Env.var("GITLEAKS_CONFIG") is .Some(p) {
+        if !p.is_empty() {
+            return bleak.config.load_file(p)?
+        }
+    }
+    if std.sys.Env.var("GITLEAKS_CONFIG_TOML") is .Some(t) {
+        if !t.is_empty() {
+            return bleak.config.load_text(t, "")?
+        }
+    }
+    let local = std.path.join(source, ".gitleaks.toml")
+    if is_file(local) {
+        return bleak.config.load_file(local)?
+    }
+    bleak.config.load_default()?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    match st {
+        .Ok(s) => s.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// The report format from `--report-format`, else from the report path's extension.
+priv fn report_format(args: Args) -> str fails { UsageError } {
+    let f = bleak.config.ascii_lower(args.report_format.trim())
+    if !f.is_empty() {
+        if f != "json" && f != "csv" && f != "junit" && f != "sarif" && f != "template" {
+            fail UsageError { msg: "unknown report format ${args.report_format}" }
+        }
+        if !args.report_template.is_empty() && f != "template" {
+            fail UsageError { msg: "Report format must be 'template' if --report-template is specified" }
+        }
+        return f
+    }
+    let p = bleak.config.ascii_lower(args.report_path)
+    if p.ends_with(".csv") { "csv" } else if p.ends_with(".json") { "json" } else if p.ends_with(".sarif") { "sarif" }
+    else { fail UsageError { msg: "Unknown report format: " } }
+}
+
+/// `.gitleaksignore` from `--gitleaks-ignore-path` (a file, or a folder holding one) and from the source.
+priv fn add_ignore_files(args: Args, source: str, mut c: bleak.report.Collector) needs { std.sys.Fs } {
+    let candidates: Vec<str> = [args.gitleaks_ignore_path.clone(), std.path.join(args.gitleaks_ignore_path, ".gitleaksignore"), std.path.join(source, ".gitleaksignore")]
+    for p in candidates {
+        if is_file(p) {
+            c.add_gitleaksignore_file(p) catch { _ => {} }
+        }
+    }
+}
+
+/// What a scan produced.
+pub struct Scanned {
+    pub findings: Vec<bleak.Finding> = []
+    pub bytes: u64 = 0
+    pub commits: u64 = 0
+}
+
+/// A scan that could not run.
+pub struct ScanError {
+    pub msg: str
+}
+
+priv fn scan(args: Args, d: bleak.detect.Detector, source: str) -> Scanned needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { ScanError } {
+    if args.command == "dir" {
+        return scan_dir(args, d, source)
+    }
+    if args.command == "stdin" {
+        let frags = bleak.sources.stdin_fragments() catch { _ => fail ScanError { msg: "could not read stdin" } }
+        return scan_fragments(d, move frags)
+    }
+    scan_git(args, d, source)?
+}
+
+/// One file's findings and scanned bytes.
+priv struct FileScan {
+    priv findings: Vec<bleak.Finding> = []
+    priv bytes: u64 = 0
+}
+
+priv fn scan_dir(args: Args, d: bleak.detect.Detector, source: str) -> Scanned needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let walk_options = bleak.sources.WalkOptions {
+        follow_symlinks: args.follow_symlinks,
+        max_file_size: args.max_target_megabytes * 1_000_000,
+    }
+    let report = bleak.sources.walk_report(source, d.config, walk_options)
+    for w in report.warnings {
+        log(args, 3, "WRN", w)
+    }
+    let file_options = bleak.sources.FileOptions { max_archive_depth: args.max_archive_depth }
+    let per = std.tasks.par_map_dynamic(report.targets, 1, { t => scan_target(d, t, file_options) })
+    let out = Scanned {}
+    for f in move per {
+        out.bytes += f.bytes
+        out.findings.append_move(move f.findings)
+    }
+    out
+}
+
+/// Scan one file; a large file's 100 KB fragments run in parallel too.
+priv fn scan_target(d: bleak.detect.Detector, t: bleak.sources.Target, options: bleak.sources.FileOptions) -> FileScan needs { std.sys.Fs, std.tasks.Tasks } {
+    let frags = bleak.sources.read_fragments(t, options)
+    let out = FileScan {}
+    for f in frags {
+        out.bytes += f.raw.len()
+    }
+    if frags.len() < 2 {
+        let sc = d.scratch()
+        for f in frags {
+            out.findings.append_move(d.detect(f, mut sc))
+        }
+        return out
+    }
+    let per = std.tasks.par_map_dynamic(frags, 1, { f => detect_one(d, f) })
+    for v in move per {
+        out.findings.append_move(move v)
+    }
+    out
+}
+
+priv fn detect_one(d: bleak.detect.Detector, f: bleak.Fragment) -> Vec<bleak.Finding> {
+    let sc = d.scratch()
+    d.detect(f, mut sc)
+}
+
+priv fn scan_fragments(d: bleak.detect.Detector, move frags: Vec<bleak.Fragment>) -> Scanned needs { std.tasks.Tasks } {
+    let out = Scanned {}
+    for f in frags {
+        out.bytes += f.raw.len()
+    }
+    let per = std.tasks.par_map_dynamic(frags, 1, { f => detect_one(d, f) })
+    for v in move per {
+        out.findings.append_move(move v)
+    }
+    out
+}
+
+priv const GIT_BATCH: u64 = 256
+
+priv fn scan_git(args: Args, d: bleak.detect.Detector, source: str) -> Scanned needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
+    let platform = if args.platform.is_empty() { bleak.Platform.Unknown } else { platform_named(args.platform) }
+    let remote = bleak.sources.remote_info(platform, source)
+    let diff = args.command == "protect" || args.staged || args.pre_commit
+    let opened = if diff {
+        try bleak.sources.open_git_diff(source, d.config, remote, args.staged)
+    } else {
+        try bleak.sources.open_git_log(source, d.config, remote, args.log_opts)
+    }
+    let .Ok(g) = opened else { fail ScanError { msg: "failed to start git" } }
+    let out = Scanned {}
+    let commits: Set<str> = []
+    let batch: Vec<bleak.Fragment> = []
+    loop {
+        let next = g.next()
+        let done = next.is_none()
+        if next is .Some(f) {
+            if !f.commit_sha.is_empty() {
+                commits.insert(f.commit_sha.clone())
+            }
+            batch.push(f)
+        }
+        if batch.len() >= GIT_BATCH || (done && batch.len() > 0) {
+            let part = scan_fragments(d, std.mem.take(mut batch))
+            out.bytes += part.bytes
+            out.findings.append_move(move part.findings)
+        }
+        if done {
+            break
+        }
+    }
+    let outcome = g.close()
+    for w in outcome.warnings {
+        log(args, 3, "WRN", w)
+    }
+    out.commits = commits.len()
+    if outcome.error is .Some(e) {
+        fail ScanError { msg: "failed to scan Git repository error=\"$e\"" }
+    }
+    out
+}
+
+priv fn platform_named(name: str) -> bleak.Platform {
+    let n = bleak.config.ascii_lower(name)
+    if n == "github" { .GitHub } else if n == "gitlab" { .GitLab } else if n == "azuredevops" { .AzureDevOps }
+    else if n == "gitea" { .Gitea } else if n == "bitbucket" { .Bitbucket } else if n == "none" { .NoPlatform } else { .Unknown }
+}
+
+/// gitleaks reports findings in scan order, which its goroutines make random; bleak sorts them.
+priv fn sort_findings(mut fs: Vec<bleak.Finding>) {
+    fs.sort_by { a, b =>
+        let c = a.file.cmp(b.file)
+        if c != .Equal { return c }
+        let c2 = a.commit.cmp(b.commit)
+        if c2 != .Equal { return c2 }
+        let c3 = a.start_line.cmp(b.start_line)
+        if c3 != .Equal { return c3 }
+        let c4 = a.start_column.cmp(b.start_column)
+        if c4 != .Equal { return c4 }
+        a.rule_id.cmp(b.rule_id)
+    }
+}
+
+/// gitleaks' `printFinding` without colour.
+priv fn print_finding(f: bleak.Finding) needs { std.sys.Stdio } {
+    let o = std.bytes.Bytes.new()
+    o.push_str("${pad("Finding:")}${f.match_text.trim()}\n")
+    o.push_str("${pad("Secret:")}${f.secret.trim()}\n")
+    o.push_str("${pad("RuleID:")}${f.rule_id}\n")
+    o.push_str("${pad("Entropy:")}${fixed6(f.entropy.to_f64())}\n")
+    if f.file.is_empty() {
+        o.push_str("\n")
+        std.sys.Stdio.write_out(o.view_of()) catch { _ => {} }
+        return
+    }
+    if f.tags.len() > 0 {
+        o.push_str("${pad("Tags:")}[${std.text.join(f.tags, " ")}]\n")
+    }
+    o.push_str("${pad("File:")}${f.file}\n")
+    o.push_str("${pad("Line:")}${f.start_line}\n")
+    if !f.commit.is_empty() {
+        o.push_str("${pad("Commit:")}${f.commit}\n")
+        o.push_str("${pad("Author:")}${f.author}\n")
+        o.push_str("${pad("Email:")}${f.email}\n")
+        o.push_str("${pad("Date:")}${f.date}\n")
+    }
+    o.push_str("${pad("Fingerprint:")}${f.fingerprint}\n")
+    if !f.link.is_empty() {
+        o.push_str("${pad("Link:")}${f.link}\n")
+    }
+    o.push_str("\n")
+    std.sys.Stdio.write_out(o.view_of()) catch { _ => {} }
+}
+
+priv fn pad(label: str) -> str {
+    let s = label.clone()
+    while s.len() < 13 {
+        s.push(" ")
+    }
+    s
+}
+
+/// `%f`: six decimals.
+priv fn fixed6(x: f64) -> str {
+    let neg = x < 0.0
+    let v = if neg { -x } else { x }
+    let scaled = (v * 1000000.0 + 0.5).floor().to_u64()
+    let frac = scaled % 1000000
+    let s = if neg { "-" } else { "" }
+    s.push("${scaled / 1000000}.")
+    let digits = "$frac"
+    for _ in digits.len()..6 {
+        s.push("0")
+    }
+    s.push(digits)
+    s
+}
+
+/// gitleaks' `bytesConvert`: `475.25 KB`, `1 MB`.
+priv fn bytes_text(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let (div, unit): (u64, str) = if n >= 1_000_000_000 { (1_000_000_000, "GB") } else if n >= 1_000_000 { (1_000_000, "MB") } else if n >= 1000 { (1000, "KB") } else { (1, "bytes") }
+    let hundredths = (n.to_f64() / div.to_f64() * 100.0 + 0.5).floor().to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac == 0 { "$whole $unit" } else if frac < 10 { "$whole.0$frac $unit" } else { "$whole.$frac $unit" }
+}
+
+/// A Go-like duration: `293ms`, `1.14s`, `812µs`.
+priv fn duration_text(ns: u64) -> str {
+    if ns >= 1_000_000_000 {
+        let cs = (ns + 5_000_000) / 10_000_000
+        let frac = cs % 100
+        return if frac == 0 { "${cs / 100}s" } else if frac < 10 { "${cs / 100}.0${frac}s" } else { "${cs / 100}.${frac}s" }
+    }
+    if ns >= 1_000_000 {
+        return "${(ns + 500_000) / 1_000_000}ms"
+    }
+    "${(ns + 500) / 1000}µs"
+}
+
+test "report and duration text" {
+    assert bytes_text(475250) == "475.25 KB"
+    assert bytes_text(1_000_000) == "1 MB"
+    assert bytes_text(12) == "12 bytes"
+    assert duration_text(293_400_000) == "293ms"
+    assert duration_text(1_140_000_000) == "1.14s"
+    assert fixed6(3.684184) == "3.684184"
+}

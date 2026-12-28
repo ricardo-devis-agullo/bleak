@@ -1,0 +1,139 @@
+namespace bleak.report
+
+/// Findings kept after gitleaks' fingerprint, `.gitleaksignore` and baseline filtering.
+pub struct Collector {
+    pub findings: Vec<bleak.Finding> = []
+    pub ignore: Set<str> = []
+    pub baseline: Vec<bleak.Finding> = []
+    pub redact: u64 = 0
+}
+
+/// The non-commit fingerprint `file:rule-id:start-line`.
+pub fn global_fingerprint(f: bleak.Finding) -> str {
+    "${f.file}:${f.rule_id}:${f.start_line}"
+}
+
+/// The fingerprint gitleaks assigns in `AddFinding`.
+pub fn fingerprint(f: bleak.Finding) -> str {
+    let global = global_fingerprint(f)
+    if f.commit.is_empty() {
+        global
+    } else {
+        "${f.commit}:$global"
+    }
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        bleak.prefix(line, line.len() - 1)
+    } else {
+        line.clone()
+    }
+}
+
+/// `strings.TrimSpace` for valid UTF-8 text: trim Unicode White_Space runes.
+priv fn trim_go_space(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let d = std.text.decode_char(s, start)
+        if !is_go_space(d.c) { break }
+        start += d.len
+    }
+    while end > start {
+        let pos = s.floor_char_boundary(end - 1)
+        let d = std.text.decode_char(s, pos)
+        if !is_go_space(d.c) { break }
+        end = pos
+    }
+    if start >= end {
+        return ""
+    }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn add_ignore_line(mut ignore: Set<str>, raw_line: str) {
+    let line = trim_go_space(strip_cr(raw_line))
+    if line.is_empty() || line.starts_with("#") {
+        return
+    }
+    let parts = line.split(":")
+    if parts.len() == 3 {
+        parts[0] = parts[0].replace("\\", "/")
+    } else if parts.len() == 4 {
+        parts[1] = parts[1].replace("\\", "/")
+    }
+    let _ = ignore.insert(std.text.join(parts, ":"))
+}
+
+/// Convert arbitrary source bytes to valid UTF-8, replacing each ill-formed
+/// byte with 0x1A as bleak does for scanned fragments.
+priv fn substitute_invalid_utf8(bytes: [u8]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let r = try std.bytes.decode_utf8_at(bytes, i)
+        match r {
+            .Ok(d) => {
+                out.push_bytes(bytes[i..i + d.len])
+                i += d.len
+            },
+            .Err(_) => {
+                out.push_byte(0x1a)
+                i += 1
+            },
+        }
+    }
+    out.to_str()?
+}
+
+priv fn add_gitleaksignore_lines(mut ignore: Set<str>, text: str) {
+    for line in text.split("\n") {
+        // bufio.Scanner's default token limit is 64 KiB including the newline.
+        // AddGitleaksIgnore ignores scanner.Err(), so scanning silently stops here.
+        if line.len() > 65535 { break }
+        add_ignore_line(mut ignore, line)
+    }
+}
+
+/// Parse `.gitleaksignore` exactly like `Detector.AddGitleaksIgnore`.
+pub fn parse_gitleaksignore(text: str) -> Set<str> {
+    let out: Set<str> = []
+    add_gitleaksignore_lines(mut out, text)
+    out
+}
+
+/// Merge `.gitleaksignore` text into this collector.
+pub fn Collector.add_gitleaksignore_text(mut c: Collector, text: str) {
+    add_gitleaksignore_lines(mut c.ignore, text)
+}
+
+/// Read and merge a `.gitleaksignore` file.
+pub fn Collector.add_gitleaksignore_file(mut c: Collector, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    let text = substitute_invalid_utf8(bytes)?
+    c.add_gitleaksignore_text(text)
+}
+
+/// Load a baseline file into this collector.
+pub fn Collector.add_baseline_file(mut c: Collector, path: str) needs { std.sys.Fs } fails { ReportError } {
+    c.baseline = load_baseline_file(path)?
+}
+
+/// Apply fingerprinting, `.gitleaksignore` and the baseline, then keep the finding.
+/// This is gitleaks' synchronous `Detector.AddFinding` without its verbose printing.
+pub fn Collector.add(mut c: Collector, move finding: bleak.Finding) {
+    let global = global_fingerprint(finding)
+    finding.fingerprint = if finding.commit.is_empty() { global.clone() } else { "${finding.commit}:$global" }
+    if c.ignore.contains(global) {
+        return
+    }
+    if !finding.commit.is_empty() && c.ignore.contains(finding.fingerprint) {
+        return
+    }
+    if c.baseline.len() > 0 && !is_new(finding, c.redact, c.baseline) {
+        return
+    }
+    c.findings.push(move finding)
+}

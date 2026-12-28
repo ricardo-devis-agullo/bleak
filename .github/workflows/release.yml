@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest, test: true }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true }
+          - { target: macos-arm64, runner: macos-latest, test: true }
+          - { target: windows-x64, runner: windows-latest, test: false }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the version
+        run: |
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' cli/main.blood)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+      - name: Install Blood
+        run: .github/actions-install-blood.sh
+      - name: Fetch packages
+        run: blood --version && blood pkg fetch
+      - name: Test
+        if: matrix.test
+        run: blood test
+      - name: Build
+        run: blood build bleak.main -o "bleak${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Smoke test
+        run: .github/smoke-test.sh "$PWD/bleak${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Package
+        run: |
+          name="bleak-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp bleak${{ runner.os == 'Windows' && '.exe' || '' }} README.md LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt "dist/$name/"
+          cd dist
+          if [ "${{ runner.os }}" = Windows ]; then 7z a -tzip "$name.zip" "$name" > /dev/null; else tar -czf "$name.tar.gz" "$name"; fi
+          rm -rf "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bleak-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "bleak $GITHUB_REF_NAME" --generate-notes

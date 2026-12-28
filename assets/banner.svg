@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 470 200" width="470" height="200" role="img" aria-label="bleak: gitleaks, ported to Blood">
+  <title>bleak: gitleaks, ported to Blood</title>
+  <defs>
+    <linearGradient id="blood" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#ff4d5e"/>
+      <stop offset="0.55" stop-color="#d10f2e"/>
+      <stop offset="1" stop-color="#7d0019"/>
+    </linearGradient>
+    <linearGradient id="drip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d10f2e"/>
+      <stop offset="1" stop-color="#7d0019"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff4d5e"/>
+      <stop offset="1" stop-color="#b30d28"/>
+    </linearGradient>
+    <mask id="keyhole">
+      <rect width="128" height="160" fill="#fff"/>
+      <circle cx="64" cy="78" r="13" fill="#000"/>
+      <path d="M57 84 L71 84 L75 108 Q64 112 53 108 Z" fill="#000"/>
+    </mask>
+  </defs>
+  <g transform="translate(24 20)">
+    <path d="M64 6 C64 6 20 58 20 86 A44 44 0 0 0 108 86 C108 58 64 6 64 6 Z" fill="url(#blood)" mask="url(#keyhole)"/>
+    <path d="M40 60 C46 46 54 34 60 26" stroke="#fff" stroke-opacity="0.35" stroke-width="6" stroke-linecap="round" fill="none"/>
+    <path d="M64 136 C64 136 55 147 55 152 A9 9 0 0 0 73 152 C73 147 64 136 64 136 Z" fill="url(#drip)"/>
+  </g>
+  <text x="168" y="118" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="104" font-weight="800" letter-spacing="-3" fill="url(#ink)">bleak</text>
+  <text x="174" y="158" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="500" fill="#8b949e">gitleaks, ported to Blood</text>
+</svg>

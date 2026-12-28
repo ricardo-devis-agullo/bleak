@@ -1,0 +1,146 @@
+namespace bleak
+
+/// The hosting platform of a git remote, used to build links to findings.
+@derive(Copy, std.Eq, std.Show)
+pub enum Platform {
+    Unknown
+    NoPlatform
+    GitHub
+    GitLab
+    AzureDevOps
+    Gitea
+    Bitbucket
+}
+
+/// Where a git source came from.
+pub struct RemoteInfo {
+    pub platform: Platform = .NoPlatform
+    pub url: str = ""
+}
+
+/// The commit a git fragment belongs to.
+pub struct CommitInfo {
+    pub author_name: str = ""
+    pub author_email: str = ""
+    pub date: str = ""
+    pub message: str = ""
+    pub remote: RemoteInfo = RemoteInfo {}
+}
+
+/// A piece of a source to scan: a file chunk, a diff hunk or stdin.
+pub struct Fragment {
+    /// The text to scan. Always valid UTF-8: sources replace ill-formed bytes one for one.
+    pub raw: str
+    /// Slash-separated path, or empty.
+    pub file_path: str = ""
+    pub symlink_file: str = ""
+    /// The path with its original separators on Windows, else empty.
+    pub windows_file_path: str = ""
+    pub commit_sha: str = ""
+    /// The line number this fragment starts on (0 when unknown).
+    pub start_line: i64 = 0
+    pub commit_info: Option<CommitInfo> = .None
+    /// Set while a composite rule collects its required findings.
+    pub inherited_from_finding: bool = false
+}
+
+/// An auxiliary finding of a composite rule.
+pub struct RequiredFinding {
+    pub rule_id: str
+    pub start_line: i64
+    pub end_line: i64
+    pub start_column: i64
+    pub end_column: i64
+    pub line: str
+    pub match_text: str
+    pub secret: str
+}
+
+/// One detected secret, with the same fields as a gitleaks report entry.
+pub struct Finding {
+    pub rule_id: str
+    pub description: str = ""
+    pub start_line: i64 = 0
+    pub end_line: i64 = 0
+    pub start_column: i64 = 0
+    pub end_column: i64 = 0
+    /// The full line(s) around the match; not reported in JSON.
+    pub line: str = ""
+    pub match_text: str = ""
+    pub secret: str = ""
+    pub file: str = ""
+    pub symlink_file: str = ""
+    pub commit: str = ""
+    pub link: str = ""
+    pub entropy: f32 = 0.0
+    pub author: str = ""
+    pub email: str = ""
+    pub date: str = ""
+    pub message: str = ""
+    pub tags: Vec<str> = []
+    pub fingerprint: str = ""
+    pub required: Vec<RequiredFinding> = []
+}
+
+/// Mask `f.secret` in place in `secret`, `match_text` and `line`. `percent` 100 or more writes `REDACTED`.
+pub fn Finding.redact(mut f: Finding, percent: u64) {
+    let masked = if percent >= 100 { "REDACTED" } else { mask_secret(f.secret, percent) }
+    if f.secret.is_empty() {
+        return
+    }
+    f.line = f.line.replace(f.secret, masked)
+    f.match_text = f.match_text.replace(f.secret, masked)
+    f.secret = masked
+}
+
+/// Keep the first `100 - percent` percent of `secret` (rounded half to even) and append `...`.
+pub fn mask_secret(secret: str, percent: u64) -> str {
+    let p = std.num.min(percent, 100)
+    let n = secret.len()
+    if n == 0 {
+        return secret.clone()
+    }
+    let keep = round_half_even(n.to_f64() * (100 - p).to_f64() / 100.0)
+    let cut = std.num.min(keep, n)
+    let out = prefix(secret, cut)
+    out.push("...")
+    out
+}
+
+/// `math.RoundToEven` for a non-negative value.
+priv fn round_half_even(x: f64) -> u64 {
+    let fl = x.floor()
+    let diff = x - fl
+    let base = fl.to_u64()
+    if diff > 0.5 {
+        base + 1
+    } else if diff < 0.5 {
+        base
+    } else if base % 2 == 0 {
+        base
+    } else {
+        base + 1
+    }
+}
+
+/// The first `n` bytes of `s`, cut back to a character boundary.
+pub fn prefix(s: str, n: u64) -> str {
+    let cut = s.floor_char_boundary(std.num.min(n, s.len()))
+    let v: view str = s[0..cut]
+    v.to_owned()
+}
+
+test "mask keeps the rounded share and appends dots" {
+    assert mask_secret("abcdefghij", 20) == "abcdefgh..."
+    assert mask_secret("abcde", 50) == "ab..."
+    assert mask_secret("abcdefg", 50) == "abcd..."
+    assert mask_secret("", 50) == ""
+}
+
+test "redact replaces every copy of the secret" {
+    let f = Finding { rule_id: "r", secret: "s3cr3t", match_text: "key=s3cr3t", line: "key=s3cr3t # s3cr3t" }
+    f.redact(100)
+    assert f.secret == "REDACTED"
+    assert f.match_text == "key=REDACTED"
+    assert f.line == "key=REDACTED # REDACTED"
+}

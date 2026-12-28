@@ -1,0 +1,111 @@
+namespace bleak.sources
+
+pub const DEFAULT_BUFFER_SIZE: u64 = 100_000
+pub const MAX_PEEK_SIZE: u64 = 25_000
+
+/// The end of the first fragment when `data` begins with the `n` bytes just read.
+/// A byte-exact port of gitleaks' `readUntilSafeBoundary`: consume at most `max_peek`
+/// further bytes until the buffer tail holds two consecutive newlines. The initial
+/// trailing newline counts toward the two, because upstream examines the current tail
+/// before reading each new byte.
+pub fn read_until_safe_boundary(data: [u8], n: u64, max_peek: u64) -> u64 {
+    let initial = std.num.min(n, data.len())
+    if initial == 0 {
+        return 0
+    }
+    // Does the initial buffer already end in consecutive newlines?
+    if is_space_byte(data[initial - 1]) {
+        let newline_count: u64 = 0
+        let i = initial
+        while i > 0 {
+            i -= 1
+            let c = data[i]
+            if c == '\n' {
+                newline_count += 1
+                if newline_count >= 2 {
+                    return initial
+                }
+            } else if is_space_byte(c) {
+                // `\r`, spaces and tabs do not reset the count.
+            } else {
+                break
+            }
+        }
+    }
+    // Otherwise read ahead: examine the tail, then grow by one byte per iteration.
+    let end = initial
+    let newline_count: u64 = 0
+    loop {
+        let last = data[end - 1]
+        if last == '\n' {
+            newline_count += 1
+            if newline_count >= 2 {
+                break
+            }
+        } else if is_space_byte(last) {
+            // Whitespace between the two newlines does not reset the count.
+        } else {
+            newline_count = 0
+        }
+        if end - initial >= max_peek {
+            break
+        }
+        if end >= data.len() {
+            // EOF
+            break
+        }
+        end += 1
+    }
+    end
+}
+
+pub fn is_space_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// Count one-byte `needle` occurrences in `data` (used for fragment line bookkeeping).
+pub fn count_byte(data: [u8], needle: u8) -> u64 {
+    let n: u64 = 0
+    for c in data {
+        if c == needle {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Whether `path` is allowed by any global allowlist, gitleaks' `shouldSkipPath`.
+pub fn should_skip_path(cfg: bleak.config.Config, path: str) -> bool {
+    for a in cfg.allowlists {
+        if a.path_allowed(path) {
+            return true
+        }
+    }
+    false
+}
+
+test "safe boundary keeps already safe LF and CRLF splits" {
+    assert read_until_safe_boundary("abc\n\ndefghijklmnop\n\nqrstuvwxyz", 5, 20) == 5
+    assert read_until_safe_boundary("a\r\n\r\nbcdefghijklmnop\n", 5, 20) == 5
+}
+
+test "safe boundary looks ahead through whitespace" {
+    let lf = "abcdefg\nhijklmnop\n\nqrstuvwxyz"
+    assert read_until_safe_boundary(lf, 5, 20) == 19
+    let crlf = "abcdefg\r\nhijklmnop\r\n\r\nqrstuvwxyz"
+    assert read_until_safe_boundary(crlf, 5, 20) == 22
+    let blank = "abcdefg\nhijklmnop\n\t  \t\nqrstuvwxyz"
+    assert read_until_safe_boundary(blank, 5, 20) == 23
+}
+
+test "safe boundary exhausts the peek budget without a blank line" {
+    assert read_until_safe_boundary("abcdefg\nhijklmnopqrstuvwxyz", 5, 20) == 25
+}
+
+test "safe boundary counts the initial trailing newline toward the two" {
+    // initial chunk "aaaa\n" is not a safe split by itself, but the very next byte
+    // completes the blank line, so only one extra byte is consumed
+    assert read_until_safe_boundary("aaaa\n\nxyz", 5, 20) == 6
+    // without the second newline the scan continues through the text
+    assert read_until_safe_boundary("aaaa\nxyz\n\nabc", 5, 20) == 10
+}

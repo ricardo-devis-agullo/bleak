@@ -1,0 +1,14 @@
+namespace bleak.readme
+
+// The library example from README.md, kept compiling and passing.
+fn scan(text: str) -> Vec<bleak.Finding> fails { bleak.config.ConfigError } {
+    let detector = bleak.detect.Detector.new(bleak.config.load_default()?, bleak.detect.Options {})
+    let scratch = detector.scratch()
+    detector.detect(bleak.Fragment { raw: text.clone(), file_path: "input.txt" }, mut scratch)
+}
+
+test "the README library example finds a key" {
+    let found = scan("aws = \"AKIALALEMEL33243OLIA\"")?
+    assert found.len() == 1
+    assert found[0].rule_id == "aws-access-token"
+}

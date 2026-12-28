@@ -1,0 +1,71 @@
+namespace bleak.config.dump
+
+/// Developer tool: print every pattern the default configuration compiles, one per record,
+/// records separated by a NUL byte, for tools/gen_precompiled.py.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let doc = toml.parse(bleak.config.DEFAULT_CONFIG) catch { _ => return 2 }
+        let out = std.bytes.Bytes.new()
+        for rv in table_array(doc, "rules") {
+            let src = string(rv, "regex")
+            if !src.is_empty() {
+                emit(mut out, src)
+                if bleak.config.split_semi_generic(src) is .Some((core, _n)) {
+                    emit(mut out, core)
+                }
+            }
+            let p = string(rv, "path")
+            if !p.is_empty() { emit(mut out, p) }
+            for av in table_array(rv, "allowlists") { emit_allowlist(mut out, av) }
+            if table(rv, "allowlist") is .Some(av) { emit_allowlist(mut out, av) }
+        }
+        for av in table_array(doc, "allowlists") { emit_allowlist(mut out, av) }
+        if table(doc, "allowlist") is .Some(av) { emit_allowlist(mut out, av) }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 1 }
+        0
+    }
+}
+
+priv fn emit(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn emit_allowlist(mut out: std.bytes.Bytes, av: toml.Value) {
+    for key in ["paths", "regexes"] {
+        let ps = strings(av, key)
+        if ps.len() == 0 { continue }
+        let refused = false
+        for alt in bleak.config.any_parts(ps) {
+            emit(mut out, alt)
+            if (try bleak.config.compile_regex(alt)).is_err() { refused = true }
+        }
+        if refused {
+            for p in ps { emit(mut out, p) }
+        }
+    }
+}
+
+priv fn table(v: toml.Value, key: str) -> Option<toml.Value> {
+    let .Table(entries) = v else { return .None }
+    for e in entries {
+        if bleak.config.ascii_lower(e.key) == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+priv fn string(v: toml.Value, key: str) -> str {
+    match table(v, key) { .Some(.Str(s)) => s, _ => "" }
+}
+
+priv fn table_array(v: toml.Value, key: str) -> Vec<toml.Value> {
+    match table(v, key) { .Some(.Array(items)) => items, _ => [] }
+}
+
+priv fn strings(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in table_array(v, key) {
+        if item is .Str(s) { out.push(s.clone()) }
+    }
+    out
+}

@@ -1,0 +1,144 @@
+namespace bleak.report
+
+priv fn sarif_message(f: bleak.Finding) -> str {
+    if f.commit.is_empty() {
+        "${f.rule_id} has detected secret for file ${f.file}."
+    } else {
+        "${f.rule_id} has detected secret for file ${f.file} at commit ${f.commit}."
+    }
+}
+
+priv fn push_sarif_string_array(mut out: std.bytes.Bytes, depth: u64, key: str, values: Vec<str>) {
+    json_newline(mut out, depth, " ")
+    push_json_string(mut out, key)
+    out.push_str(": ")
+    if values.len() == 0 {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..values.len() {
+        json_newline(mut out, depth + 1, " ")
+        push_json_string(mut out, values[i])
+        if i + 1 < values.len() { out.push_byte(',') }
+    }
+    json_close_array(mut out, depth, " ")
+}
+
+priv fn push_sarif_rules(mut out: std.bytes.Bytes, cfg: bleak.config.Config) {
+    json_newline(mut out, 5, " ")
+    push_json_string(mut out, "rules")
+    out.push_str(": ")
+    if cfg.rules.len() == 0 {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..cfg.rules.len() {
+        let r = cfg.rules[i]
+        json_newline(mut out, 6, " ")
+        out.push_byte('{')
+        json_field_str(mut out, 7, " ", "id", r.id, true)
+        json_open_object_field(mut out, 7, " ", "shortDescription")
+        json_field_str(mut out, 8, " ", "text", r.description, false)
+        json_close_object(mut out, 7, " ")
+        json_close_object(mut out, 6, " ")
+        if i + 1 < cfg.rules.len() { out.push_byte(',') }
+    }
+    json_close_array(mut out, 5, " ")
+}
+
+priv fn push_sarif_locations(mut out: std.bytes.Bytes, f: bleak.Finding) {
+    out.push_byte('[')
+    json_newline(mut out, 6, " ")
+    out.push_byte('{')
+    json_open_object_field(mut out, 7, " ", "physicalLocation")
+    json_open_object_field(mut out, 8, " ", "artifactLocation")
+    let uri = if f.symlink_file.is_empty() { f.file } else { f.symlink_file }
+    json_field_str(mut out, 9, " ", "uri", uri, false)
+    json_close_object(mut out, 8, " ")
+    out.push_byte(',')
+    json_open_object_field(mut out, 8, " ", "region")
+    json_field_i64(mut out, 9, " ", "startLine", f.start_line, true)
+    json_field_i64(mut out, 9, " ", "startColumn", f.start_column, true)
+    json_field_i64(mut out, 9, " ", "endLine", f.end_line, true)
+    json_field_i64(mut out, 9, " ", "endColumn", f.end_column, true)
+    json_open_object_field(mut out, 9, " ", "snippet")
+    json_field_str(mut out, 10, " ", "text", f.secret, false)
+    json_close_object(mut out, 9, " ")
+    json_close_object(mut out, 8, " ")
+    json_close_object(mut out, 7, " ")
+    json_close_object(mut out, 6, " ")
+    json_close_array(mut out, 5, " ")
+}
+
+priv fn push_sarif_result(mut out: std.bytes.Bytes, f: bleak.Finding) {
+    out.push_byte('{')
+    json_open_object_field(mut out, 5, " ", "message")
+    json_field_str(mut out, 6, " ", "text", sarif_message(f), false)
+    json_close_object(mut out, 5, " ")
+    out.push_byte(',')
+    json_field_str(mut out, 5, " ", "ruleId", f.rule_id, true)
+
+    json_newline(mut out, 5, " ")
+    push_json_string(mut out, "locations")
+    out.push_str(": ")
+    push_sarif_locations(mut out, f)
+    out.push_byte(',')
+
+    json_open_object_field(mut out, 5, " ", "partialFingerprints")
+    json_field_str(mut out, 6, " ", "commitSha", f.commit, true)
+    json_field_str(mut out, 6, " ", "email", f.email, true)
+    json_field_str(mut out, 6, " ", "author", f.author, true)
+    json_field_str(mut out, 6, " ", "date", f.date, true)
+    json_field_str(mut out, 6, " ", "commitMessage", f.message, false)
+    json_close_object(mut out, 5, " ")
+    out.push_byte(',')
+
+    json_open_object_field(mut out, 5, " ", "properties")
+    push_sarif_string_array(mut out, 6, "tags", f.tags)
+    json_close_object(mut out, 5, " ")
+    json_close_object(mut out, 4, " ")
+}
+
+priv fn push_sarif_results(mut out: std.bytes.Bytes, findings: Vec<bleak.Finding>) {
+    json_newline(mut out, 3, " ")
+    push_json_string(mut out, "results")
+    out.push_str(": ")
+    if findings.len() == 0 {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..findings.len() {
+        json_newline(mut out, 4, " ")
+        push_sarif_result(mut out, findings[i])
+        if i + 1 < findings.len() { out.push_byte(',') }
+    }
+    json_close_array(mut out, 3, " ")
+}
+
+/// Write the SARIF report, byte-identical to gitleaks' SarifReporter.
+pub fn write_sarif(findings: Vec<bleak.Finding>, cfg: bleak.config.Config, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    json_field_str(mut out, 1, " ", "$$schema", "https://json.schemastore.org/sarif-2.1.0.json", true)
+    json_field_str(mut out, 1, " ", "version", "2.1.0", true)
+
+    json_open_array_field(mut out, 1, " ", "runs")
+    json_newline(mut out, 2, " ")
+    out.push_byte('{')
+    json_open_object_field(mut out, 3, " ", "tool")
+    json_open_object_field(mut out, 4, " ", "driver")
+    json_field_str(mut out, 5, " ", "name", "gitleaks", true)
+    json_field_str(mut out, 5, " ", "semanticVersion", "v8.0.0", true)
+    json_field_str(mut out, 5, " ", "informationUri", "https://github.com/gitleaks/gitleaks", true)
+    push_sarif_rules(mut out, cfg)
+    json_close_object(mut out, 4, " ")
+    json_close_object(mut out, 3, " ")
+    out.push_byte(',')
+    push_sarif_results(mut out, findings)
+    json_close_object(mut out, 2, " ")
+    json_close_array(mut out, 1, " ")
+    json_close_object(mut out, 0, " ")
+    out.push_byte('\n')
+}

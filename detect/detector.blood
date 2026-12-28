@@ -1,0 +1,405 @@
+namespace bleak.detect
+
+priv const ALLOW_SIGNATURE: str = "gitleaks:allow"
+
+/// Detector settings, with gitleaks' CLI defaults.
+pub struct Options {
+    /// Redact secrets in findings: 0 keeps them, 1..99 keeps that share masked, 100 hides them.
+    pub redact: u64 = 0
+    pub max_decode_depth: u64 = 5
+    /// Skip fragments larger than this many megabytes (0: no limit).
+    pub max_target_megabytes: u64 = 0
+    pub ignore_gitleaks_allow: bool = false
+    /// The baseline file, which scans skip like the configuration file.
+    pub baseline_path: str = ""
+}
+
+/// Rules compiled for scanning, shared read-only by every worker.
+pub struct Detector {
+    pub config: bleak.config.Config
+    pub options: Options
+    priv keywords: KeywordSet
+    /// Keyword ids of each rule; empty means always run.
+    priv rule_keywords: Vec<Vec<u32>>
+}
+
+/// Per-worker reusable state.
+pub struct Scratch {
+    priv found: Vec<u32>
+    priv generation: u32 = 0
+    priv newlines: Vec<u64> = []
+    priv newlines_ready: bool = false
+    /// Offsets of every `gitleaks:allow` in the fragment, found with the newlines.
+    priv allow_marks: Vec<u64> = []
+}
+
+pub fn Detector.new(move cfg: bleak.config.Config, move options: Options) -> Detector {
+    let kws = cfg.keywords()
+    let index: Map<str, u32> = Map.new()
+    for i in 0..kws.len() {
+        index.insert(kws[i].clone(), i.to_u32())
+    }
+    let rule_keywords: Vec<Vec<u32>> = []
+    for r in cfg.rules {
+        let ids: Vec<u32> = []
+        for k in r.keywords {
+            if index.lookup(k) is .Some(id) {
+                ids.push(id)
+            }
+        }
+        rule_keywords.push(ids)
+    }
+    let keywords = KeywordSet.build(kws)
+    Detector { config: cfg, options, keywords, rule_keywords }
+}
+
+pub fn Detector.scratch(d: Detector) -> Scratch {
+    Scratch { found: Vec.filled(d.keywords.count, 0u32) }
+}
+
+/// Scan one fragment and return its findings, de-duplicated and redacted as gitleaks does.
+pub fn Detector.detect(d: Detector, fragment: bleak.Fragment, mut sc: Scratch) -> Vec<bleak.Finding> {
+    let findings: Vec<bleak.Finding> = []
+    sc.newlines_ready = false
+    if !fragment.file_path.is_empty() {
+        if fragment.file_path == d.config.path || (!d.options.baseline_path.is_empty() && fragment.file_path == d.options.baseline_path) {
+            return findings
+        }
+    }
+    if commit_or_path_allowed(fragment, d.config.allowlists) {
+        return findings
+    }
+    let segments: Vec<bleak.codec.EncodedSegment> = []
+    d.scan_pass(fragment, fragment.raw, segments, mut sc, mut findings)
+    if d.options.max_decode_depth == 0 {
+        return filter(move findings, d.options.redact)
+    }
+    let decoder = bleak.codec.Decoder.new()
+    let (first, first_segments) = decoder.decode(fragment.raw, segments)
+    let current = first
+    segments = first_segments
+    let depth: u64 = 1
+    while segments.len() > 0 {
+        d.scan_pass(fragment, current, segments, mut sc, mut findings)
+        depth += 1
+        if depth > d.options.max_decode_depth {
+            break
+        }
+        let (next, next_segments) = decoder.decode(current, segments)
+        current = next
+        segments = next_segments
+    }
+    filter(move findings, d.options.redact)
+}
+
+/// The indexes of the rules the keyword prefilter selects for `text`.
+pub fn Detector.active_rules(d: Detector, text: str, mut sc: Scratch) -> Vec<u64> {
+    sc.generation += 1
+    let generation = sc.generation
+    let found_any = d.keywords.scan(text, mut sc.found, generation) > 0
+    let out: Vec<u64> = []
+    for ri in 0..d.config.rules.len() {
+        let ids = d.rule_keywords[ri].view_of()
+        if ids.len() == 0 || (found_any && any_found(ids, sc.found, generation)) {
+            out.push(ri)
+        }
+    }
+    out
+}
+
+/// One pass of every selected rule over `text` (the raw fragment or a decoded version of it).
+priv fn Detector.scan_pass(d: Detector, fragment: bleak.Fragment, text: str, segments: Vec<bleak.codec.EncodedSegment>, mut sc: Scratch, mut findings: Vec<bleak.Finding>) {
+    sc.generation += 1
+    let generation = sc.generation
+    let found_any = d.keywords.scan(text, mut sc.found, generation) > 0
+    for ri in 0..d.config.rules.len() {
+        let ids = d.rule_keywords[ri].view_of()
+        if ids.len() == 0 || (found_any && any_found(ids, sc.found, generation)) {
+            let got = d.detect_rule(fragment, text, ri, segments, mut sc)
+            findings.append_move(move got)
+        }
+    }
+}
+
+priv fn any_found(ids: [u32], found: Vec<u32>, generation: u32) -> bool {
+    for k in ids {
+        if found[k.to_u64()] == generation {
+            return true
+        }
+    }
+    false
+}
+
+/// Scan `current` (the raw text or a decoded pass of it) with rule `ri`.
+pub fn Detector.detect_rule(d: Detector, fragment: bleak.Fragment, current: str, ri: u64, segments: Vec<bleak.codec.EncodedSegment>, mut sc: Scratch) -> Vec<bleak.Finding> {
+    let findings: Vec<bleak.Finding> = []
+    let r = d.config.rules[ri]
+    if r.skip_report && !fragment.inherited_from_finding {
+        return findings
+    }
+    if commit_or_path_allowed(fragment, r.allowlists) {
+        return findings
+    }
+    if r.path is .Some(p) {
+        let path_hit = regex.is_match(p, fragment.file_path) || (!fragment.windows_file_path.is_empty() && regex.is_match(p, fragment.windows_file_path))
+        if r.regex.is_none() && segments.len() == 0 {
+            if path_hit && !fragment.file_path.is_empty() {
+                let f = bleak.Finding {
+                    rule_id: r.id.clone(),
+                    description: r.description.clone(),
+                    file: fragment.file_path.clone(),
+                    symlink_file: fragment.symlink_file.clone(),
+                    commit: fragment.commit_sha.clone(),
+                    match_text: "file detected: ${fragment.file_path}",
+                    tags: r.tags.clone(),
+                }
+                add_commit_info(mut f, fragment)
+                findings.push(move f)
+                return findings
+            }
+        } else if !path_hit {
+            return findings
+        }
+    }
+    let .Some(re) = r.regex else { return findings }
+    if d.options.max_target_megabytes > 0 && current.len() / 1_000_000 > d.options.max_target_megabytes {
+        return findings
+    }
+    let hay: [u8] = current
+    let from: u64 = 0
+    while from <= hay.len() {
+        let found = match r.core {
+            .Some(core) => next_core_match(re, core, r.core_prefix, current, from),
+            .None => next_match(re, current, from),
+        }
+        let .Some(m) = found else { break }
+        let (lo, hi) = m
+        from = if hi > lo { hi } else { hi + 1 }
+        let secret = trim_newlines(current, lo, hi)
+        let start = lo
+        let end = hi
+        let meta_tags: Vec<str> = []
+        let current_line = ""
+        if segments.len() > 0 {
+            let segs = bleak.codec.segments_with_decoded_overlap(segments, lo, hi)
+            if segs.len() == 0 {
+                continue
+            }
+            let (a, b) = bleak.codec.adjust_match_index(segs, lo, hi)
+            start = a
+            end = b
+            meta_tags = bleak.codec.tags(segs)
+            current_line = bleak.codec.current_line(segs, current)
+        } else {
+            end = lo + secret.len()
+        }
+        let raw = fragment.raw
+        if !sc.newlines_ready {
+            newline_indices(raw, mut sc.newlines)
+            find_all(raw, ALLOW_SIGNATURE, mut sc.allow_marks)
+            sc.newlines_ready = true
+        }
+        let loc = location(sc.newlines, raw, start, end)
+        let end_line_index = if end > loc.end_line_index { end } else { loc.end_line_index }
+        let tags = r.tags.clone()
+        tags.append_move(move meta_tags)
+        let f = bleak.Finding {
+            rule_id: r.id.clone(),
+            description: r.description.clone(),
+            start_line: fragment.start_line + loc.start_line,
+            end_line: fragment.start_line + loc.end_line,
+            start_column: loc.start_column,
+            end_column: loc.end_column,
+            match_text: secret.clone(),
+            secret: secret,
+            file: fragment.file_path.clone(),
+            symlink_file: fragment.symlink_file.clone(),
+            commit: fragment.commit_sha.clone(),
+            tags,
+        }
+        add_commit_info(mut f, fragment)
+        if !d.options.ignore_gitleaks_allow && marked_between(sc.allow_marks, loc.start_line_index, end_line_index, ALLOW_SIGNATURE.len()) {
+            continue
+        }
+        if secret_from_groups(re, r.secret_group, f.secret) is .Some(s) {
+            f.secret = s
+        }
+        let entropy = shannon_entropy(f.secret)
+        f.entropy = entropy.to_f32()
+        if r.entropy != 0.0 && entropy <= r.entropy {
+            continue
+        }
+        // The line can be megabytes long in minified files: copy it only for surviving candidates.
+        f.line = slice_text(raw, loc.start_line_index, end_line_index)
+        if current_line.is_empty() {
+            current_line = f.line.clone()
+        }
+        if finding_allowed(f, fragment, current_line, d.config.allowlists) {
+            continue
+        }
+        if finding_allowed(f, fragment, current_line, r.allowlists) {
+            continue
+        }
+        findings.push(move f)
+    }
+    if fragment.inherited_from_finding || r.required.len() == 0 {
+        return findings
+    }
+    d.process_required(fragment, current, ri, segments, move findings, mut sc)
+}
+
+/// The next leftmost-first match at or after `from`, like Go's `FindAllStringIndex` step.
+pub fn next_match(re: regex.Matcher, hay: str, from: u64) -> Option<(u64, u64)> {
+    let b: [u8] = hay
+    let .Some(sp) = regex.Matcher.find_bytes_at(re, b, from) else { return .None }
+    if re.captures_at(hay, sp.lo) is .Some(c) {
+        if c.group(0) is .Some(g) {
+            return .Some(g)
+        }
+    }
+    .Some((sp.lo, sp.hi))
+}
+
+/// `next_match` for a semi-generic rule `[\w.-]{0,prefix}?CORE`: the DFA finds the earliest CORE
+/// match at `k`; the full match starts at the first of the (at most `prefix`) word, `.` or `-`
+/// bytes just before `k`, and that start is the earliest a full match can have. The Pike VM then
+/// only runs from that start to get Go's leftmost-first end.
+pub fn next_core_match(re: regex.Matcher, core: regex.Matcher, prefix: u64, hay: str, from: u64) -> Option<(u64, u64)> {
+    let b: [u8] = hay
+    let .Some(sp) = regex.Matcher.find_bytes_at(core, b, from) else { return .None }
+    let k = sp.lo
+    let limit = if k >= from + prefix { k - prefix } else { from }
+    let s = k
+    while s > limit && is_prefix_byte(b[s - 1]) {
+        s -= 1
+    }
+    if re.captures_at(hay, s) is .Some(c) {
+        if c.group(0) is .Some(g) {
+            return .Some(g)
+        }
+    }
+    .Some((s, sp.hi))
+}
+
+@inline(always)
+priv fn is_prefix_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+}
+
+/// The capture group gitleaks reports as the secret: `secret_group` when set, else the first
+/// non-empty group. `.None` keeps the whole match.
+pub fn secret_from_groups(re: regex.Matcher, secret_group: u64, secret: str) -> Option<str> {
+    let .Some(c) = re.captures(secret) else { return .None }
+    let n = c.len()
+    if n < 2 {
+        return .None
+    }
+    if secret_group > 0 {
+        if secret_group >= n {
+            return .None
+        }
+        return .Some(c.text(secret, secret_group) ?? "")
+    }
+    for g in 1..n {
+        if c.text(secret, g) is .Some(t) {
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+/// Every offset of `needle` in `text`, into `out`.
+priv fn find_all(text: str, needle: str, mut out: Vec<u64>) {
+    out.clear()
+    let from: u64 = 0
+    while (try text.find_from(needle, from)) is .Ok(at) {
+        out.push(at)
+        from = at + 1
+    }
+}
+
+/// Whether some mark `m` has `lo <= m` and `m + len <= hi`.
+priv fn marked_between(marks: Vec<u64>, lo: u64, hi: u64, len: u64) -> bool {
+    for m in marks {
+        if m >= lo && m + len <= hi {
+            return true
+        }
+    }
+    false
+}
+
+/// `strings.Trim(text[lo..hi], "\n")`.
+priv fn trim_newlines(text: str, lo: u64, hi: u64) -> str {
+    let b: [u8] = text
+    let a = lo
+    let z = hi
+    while a < z && b[a] == '\n' { a += 1 }
+    while z > a && b[z - 1] == '\n' { z -= 1 }
+    slice_text(text, a, z)
+}
+
+/// `text[lo..hi]`, clamped and widened to character boundaries so it never traps.
+pub fn slice_text(text: str, lo: u64, hi: u64) -> str {
+    let n = text.len()
+    let a = text.floor_char_boundary(std.num.min(lo, n))
+    let z = std.num.min(std.num.max(hi, a), n)
+    while z < n && !text.is_char_boundary(z) { z += 1 }
+    let v: view str = text[a..z]
+    v.to_owned()
+}
+
+priv fn add_commit_info(mut f: bleak.Finding, fragment: bleak.Fragment) {
+    if fragment.commit_info is .Some(ci) {
+        f.author = ci.author_name.clone()
+        f.date = ci.date.clone()
+        f.email = ci.author_email.clone()
+        f.message = ci.message.clone()
+        f.link = scm_link(ci.remote, f)
+    }
+}
+
+/// Shannon entropy in bits per byte, counting Unicode scalars as gitleaks does.
+pub fn shannon_entropy(s: str) -> f64 {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return 0.0
+    }
+    let counts = [0u64; 256]
+    let ascii = true
+    for c in b {
+        counts[c.to_u64()] += 1
+        if c >= 128 { ascii = false }
+    }
+    let inv = 1.0 / b.len().to_f64()
+    let e: f64 = 0.0
+    if ascii {
+        for i in 0..256 {
+            let n = counts[i]
+            if n > 0 {
+                let f = n.to_f64() * inv
+                e -= f * f.log2()
+            }
+        }
+        return e
+    }
+    let runes: Map<u32, u64> = Map.new()
+    for ch in s.chars() {
+        let key: u32 = ch
+        let prev: u64 = runes.lookup(key) ?? 0
+        runes.insert(key, prev + 1)
+    }
+    runes.for_each { _k, n =>
+        let f = n.to_f64() * inv
+        e -= f * f.log2()
+    }
+    e
+}
+
+test "entropy matches gitleaks" {
+    assert shannon_entropy("") == 0.0
+    assert shannon_entropy("aaaa") == 0.0
+    let e = shannon_entropy("ab")
+    assert e > 0.999 && e < 1.001
+}

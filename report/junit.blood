@@ -1,0 +1,94 @@
+namespace bleak.report
+
+/// Append `s` escaped as encoding/xml escapes character data and attribute values.
+pub fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == 34 {
+            out.push_str("&#34;")
+        } else if c == 39 {
+            out.push_str("&#39;")
+        } else if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '\t' {
+            out.push_str("&#x9;")
+        } else if c == '\n' {
+            out.push_str("&#xA;")
+        } else if c == '\r' {
+            out.push_str("&#xD;")
+        } else if !xml_char_allowed(c) {
+            out.push_str("�")
+        } else {
+            for j in i..i + d.len {
+                out.push_byte(b[j])
+            }
+        }
+        i += d.len
+    }
+}
+
+priv fn xml_char_allowed(c: u32) -> bool {
+    c == 0x09 || c == 0x0a || c == 0x0d ||
+        (c >= 0x20 && c <= 0xd7ff) || (c >= 0xe000 && c <= 0xfffd) ||
+        (c >= 0x10000 && c <= 0x10ffff)
+}
+
+priv fn push_xml_attr(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"")
+    push_xml_escaped(mut out, value)
+    out.push_byte('"')
+}
+
+priv fn junit_message(f: bleak.Finding) -> str {
+    if f.commit.is_empty() {
+        "${f.rule_id} has detected a secret in file ${f.file}, line ${f.start_line}."
+    } else {
+        "${f.rule_id} has detected a secret in file ${f.file}, line ${f.start_line}, at commit ${f.commit}."
+    }
+}
+
+/// Write the JUnit XML report, byte-identical to gitleaks' JunitReporter.
+pub fn write_junit(findings: Vec<bleak.Finding>, mut out: std.bytes.Bytes) {
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n")
+    out.push_str("\t<testsuite")
+    push_xml_attr(mut out, "failures", std.text.show(findings.len()))
+    push_xml_attr(mut out, "name", "gitleaks")
+    push_xml_attr(mut out, "tests", std.text.show(findings.len()))
+    push_xml_attr(mut out, "time", "")
+    if findings.len() == 0 {
+        out.push_str("></testsuite>\n</testsuites>")
+        return
+    }
+    out.push_str(">\n")
+    for f in findings {
+        let message = junit_message(f)
+        out.push_str("\t\t<testcase")
+        push_xml_attr(mut out, "classname", f.description)
+        push_xml_attr(mut out, "file", f.file)
+        push_xml_attr(mut out, "name", message)
+        push_xml_attr(mut out, "time", "")
+        out.push_str(">\n")
+        out.push_str("\t\t\t<failure")
+        push_xml_attr(mut out, "message", message)
+        push_xml_attr(mut out, "type", f.description)
+        out.push_byte('>')
+        let data = std.bytes.Bytes.with_capacity(512)
+        if std.f32.is_finite(f.entropy) {
+            push_finding_json(mut data, f, 0, "\t")
+        }
+        let data_text = data.to_str() ?? ""
+        push_xml_escaped(mut out, data_text)
+        out.push_str("</failure>\n")
+        out.push_str("\t\t</testcase>\n")
+    }
+    out.push_str("\t</testsuite>\n</testsuites>")
+}

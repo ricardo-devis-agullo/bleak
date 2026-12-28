@@ -1,0 +1,289 @@
+namespace bleak.detect
+
+/// Where a match sits, in gitleaks' (quirky) line and column numbering.
+@derive(Copy)
+pub struct Location {
+    pub start_line: i64 = 0
+    pub end_line: i64 = 0
+    pub start_column: i64 = 0
+    pub end_column: i64 = 0
+    pub start_line_index: u64 = 0
+    pub end_line_index: u64 = 0
+}
+
+/// Byte offsets of every `\n` in `raw`, into `out`.
+pub fn newline_indices(raw: str, mut out: Vec<u64>) {
+    out.clear()
+    let b: [u8] = raw
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            out.push(i)
+        }
+    }
+}
+
+/// The first index `i` with `xs[i] > x` (or `>= x` when `inclusive`), or `xs.len()`.
+priv fn first_above(xs: [u64], x: u64, inclusive: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let above = if inclusive { xs[mid] >= x } else { xs[mid] > x }
+        if above { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// gitleaks' `location`: the line of `start` and of `end`, with columns counted from the newline
+/// that ends the previous line. A binary search finds the same lines as gitleaks' linear walk.
+pub fn location(newlines: Vec<u64>, raw: str, start: u64, end: u64) -> Location {
+    let loc = Location {}
+    let single: Vec<u64> = [raw.len()]
+    let nl: [u64] = if newlines.len() == 0 { single.view_of() } else { newlines.view_of() }
+    let n = nl.len()
+    let si = first_above(nl, start, false)
+    let line_set = si < n
+    if line_set {
+        let prev = if si == 0 { 0 } else { nl[si - 1] }
+        loc.start_line = si.to_i64()
+        loc.end_line = si.to_i64()
+        loc.start_column = start.to_i64() - prev.to_i64() + 1
+        loc.start_line_index = prev
+        loc.end_line_index = nl[si]
+    }
+    let ei = first_above(nl, end, true)
+    if ei < n && (ei > 0 || end > 0) {
+        let prev = if ei == 0 { 0 } else { nl[ei - 1] }
+        loc.end_line = ei.to_i64()
+        loc.end_column = end.to_i64() - prev.to_i64()
+        loc.end_line_index = nl[ei]
+    }
+    if !line_set {
+        let prev = nl[n - 1]
+        loc.start_column = start.to_i64() - prev.to_i64() + 1
+        loc.end_column = end.to_i64() - prev.to_i64()
+        loc.start_line = n.to_i64()
+        loc.end_line = n.to_i64()
+        let b: [u8] = raw
+        let i = end
+        while i < b.len() && b[i] != '\n' && b[i] != '\r' {
+            i += 1
+        }
+        loc.end_line_index = i
+    }
+    loc
+}
+
+/// Whether the fragment's commit or path is allowed by any allowlist (gitleaks'
+/// `checkCommitOrPathAllowed`). `And` lists with regexes or stopwords are checked per finding.
+pub fn commit_or_path_allowed(fragment: bleak.Fragment, lists: Vec<bleak.config.Allowlist>) -> bool {
+    if fragment.file_path.is_empty() && fragment.commit_sha.is_empty() {
+        return false
+    }
+    for a in lists {
+        let commit_ok = a.commit_allowed(fragment.commit_sha)
+        let path_ok = a.path_allowed(fragment.file_path) || (!fragment.windows_file_path.is_empty() && a.path_allowed(fragment.windows_file_path))
+        let allowed = if a.condition == .And {
+            if a.regexes.len() > 0 || a.stopwords.len() > 0 {
+                false
+            } else {
+                (a.commits.len() == 0 || commit_ok) && (a.paths.len() == 0 || path_ok)
+            }
+        } else {
+            commit_ok || path_ok
+        }
+        if allowed {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any allowlist allows the finding (gitleaks' `checkFindingAllowed`).
+pub fn finding_allowed(f: bleak.Finding, fragment: bleak.Fragment, current_line: str, lists: Vec<bleak.config.Allowlist>) -> bool {
+    for a in lists {
+        let target: view str = match a.regex_target {
+            .Secret => f.secret,
+            .Match => f.match_text,
+            .Line => current_line,
+        }
+        let regex_ok = a.regex_allowed(target)
+        let stop_ok = a.stopword_in(f.secret).is_some()
+        let allowed = if a.condition == .And {
+            let ok = true
+            if a.commits.len() > 0 { ok = ok && a.commit_allowed(fragment.commit_sha) }
+            if a.paths.len() > 0 {
+                ok = ok && (a.path_allowed(fragment.file_path) || (!fragment.windows_file_path.is_empty() && a.path_allowed(fragment.windows_file_path)))
+            }
+            if a.regexes.len() > 0 { ok = ok && regex_ok }
+            if a.stopwords.len() > 0 { ok = ok && stop_ok }
+            ok
+        } else {
+            regex_ok || stop_ok
+        }
+        if allowed {
+            return true
+        }
+    }
+    false
+}
+
+/// Drop generic findings that a specific rule also found on the same line, then redact.
+pub fn filter(move findings: Vec<bleak.Finding>, redact: u64) -> Vec<bleak.Finding> {
+    let keep: Vec<bool> = Vec.filled(findings.len(), true)
+    for i in 0..findings.len() {
+        let f = findings[i]
+        if !bleak.config.ascii_lower(f.rule_id).contains("generic") {
+            continue
+        }
+        for j in 0..findings.len() {
+            let g = findings[j]
+            if f.start_line == g.start_line && f.commit == g.commit && f.rule_id != g.rule_id
+                && g.secret.contains(f.secret) && !bleak.config.ascii_lower(g.rule_id).contains("generic") {
+                keep[i] = false
+                break
+            }
+        }
+    }
+    let out: Vec<bleak.Finding> = []
+    let i: u64 = 0
+    for f in move findings {
+        if keep[i] {
+            if redact > 0 {
+                f.redact(redact)
+            }
+            out.push(move f)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Composite rules: keep each primary finding that has a finding of every required rule nearby.
+pub fn Detector.process_required(d: Detector, fragment: bleak.Fragment, current: str, ri: u64, segments: Vec<bleak.codec.EncodedSegment>, move primaries: Vec<bleak.Finding>, mut sc: Scratch) -> Vec<bleak.Finding> {
+    if primaries.len() == 0 {
+        return primaries
+    }
+    let r = d.config.rules[ri]
+    let inherited = bleak.Fragment {
+        raw: fragment.raw.clone(),
+        file_path: fragment.file_path.clone(),
+        symlink_file: fragment.symlink_file.clone(),
+        windows_file_path: fragment.windows_file_path.clone(),
+        commit_sha: fragment.commit_sha.clone(),
+        start_line: fragment.start_line,
+        commit_info: fragment.commit_info.clone(),
+        inherited_from_finding: true,
+    }
+    let all: Vec<Vec<bleak.Finding>> = []
+    for q in r.required {
+        let found: Vec<bleak.Finding> = []
+        if q.rule_index < d.config.rules.len() {
+            found = d.detect_rule(inherited, current, q.rule_index, segments, mut sc)
+        }
+        all.push(move found)
+    }
+    let out: Vec<bleak.Finding> = []
+    for p in move primaries {
+        let reqs: Vec<bleak.RequiredFinding> = []
+        let covered: Vec<bool> = Vec.filled(r.required.len(), false)
+        for qi in 0..r.required.len() {
+            let q = r.required[qi]
+            for rf in all[qi] {
+                if within_proximity(p, rf, q) {
+                    covered[qi] = true
+                    reqs.push(bleak.RequiredFinding {
+                        rule_id: rf.rule_id.clone(),
+                        start_line: rf.start_line,
+                        end_line: rf.end_line,
+                        start_column: rf.start_column,
+                        end_column: rf.end_column,
+                        line: rf.line.clone(),
+                        match_text: rf.match_text.clone(),
+                        secret: rf.secret.clone(),
+                    })
+                }
+            }
+        }
+        let all_covered = true
+        for c in covered {
+            if !c { all_covered = false }
+        }
+        if reqs.len() > 0 && all_covered {
+            p.required.append_move(move reqs)
+            out.push(move p)
+        }
+    }
+    out
+}
+
+priv fn within_proximity(p: bleak.Finding, q: bleak.Finding, req: bleak.config.Required) -> bool {
+    if req.within_lines >= 0 && abs_i64(p.start_line - q.start_line) > req.within_lines {
+        return false
+    }
+    if req.within_columns >= 0 && abs_i64(p.start_column - q.start_column) > req.within_columns {
+        return false
+    }
+    true
+}
+
+priv fn abs_i64(x: i64) -> i64 { if x < 0 { -x } else { x } }
+
+/// A link to the finding on the remote's web UI, or empty.
+pub fn scm_link(remote: bleak.RemoteInfo, f: bleak.Finding) -> str {
+    if remote.platform == .Unknown || remote.platform == .NoPlatform || f.commit.is_empty() {
+        return ""
+    }
+    let path = f.file.clone()
+    let inner = false
+    if (try f.file.find("!")) is .Ok(at) {
+        path = bleak.prefix(f.file, at)
+        inner = true
+    }
+    path = path.replace("%", "%25").replace(" ", "%20")
+    let lower = bleak.config.ascii_lower(path)
+    let notebook_or_md = lower.ends_with(".ipynb") || lower.ends_with(".md")
+    let url = remote.url
+    let commit = f.commit
+    match remote.platform {
+        .GitHub => {
+            let link = "$url/blob/$commit/$path"
+            if inner { return link }
+            if notebook_or_md { link.push("?plain=1") }
+            if f.start_line != 0 { link.push("#L${f.start_line}") }
+            if f.end_line != f.start_line { link.push("-L${f.end_line}") }
+            link
+        }
+        .GitLab => {
+            let link = "$url/blob/$commit/$path"
+            if inner { return link }
+            if f.start_line != 0 { link.push("#L${f.start_line}") }
+            if f.end_line != f.start_line { link.push("-${f.end_line}") }
+            link
+        }
+        .AzureDevOps => {
+            let link = "$url/commit/$commit?path=/$path"
+            if inner { return link }
+            if f.start_line != 0 { link.push("&line=${f.start_line}") }
+            if f.end_line != f.start_line { link.push("&lineEnd=${f.end_line}") }
+            link.push("&lineStartColumn=1&lineEndColumn=10000000&type=2&lineStyle=plain&_a=files")
+            link
+        }
+        .Gitea => {
+            let link = "$url/src/commit/$commit/$path"
+            if inner { return link }
+            if notebook_or_md { link.push("?display=source") }
+            if f.start_line != 0 { link.push("#L${f.start_line}") }
+            if f.end_line != f.start_line { link.push("-L${f.end_line}") }
+            link
+        }
+        .Bitbucket => {
+            let link = "$url/src/$commit/$path"
+            if inner { return link }
+            if f.start_line != 0 { link.push("#lines-${f.start_line}") }
+            if f.end_line != f.start_line { link.push(":${f.end_line}") }
+            link
+        }
+        _ => "",
+    }
+}

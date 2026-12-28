@@ -1,0 +1,519 @@
+namespace bleak.detect
+
+priv const ENCODED_TEST_VALUES: str = r##"
+# Decoded
+-----BEGIN PRIVATE KEY-----
+135f/bRUBHrbHqLY/xS3I7Oth+8rgG+0tBwfMcbk05Sgxq6QUzSYIQAop+WvsTwk2sR+C38g0Mnb
+u+QDkg0spw==
+-----END PRIVATE KEY-----
+
+# Encoded
+private_key: 'LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCjQzNWYvYlJVQkhyYkhxTFkveFMzSTdPdGgrOHJnRyswdEJ3Zk1jYmswNVNneHE2UVV6U1lJUUFvcCtXdnNUd2syc1IrQzM4ZzBNbmIKdStRRGtnMHNwdz09Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K'
+
+# Double Encoded: b64 encoded aws config inside a jwt
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiY29uZmlnIjoiVzJSbFptRjFiSFJkQ25KbFoybHZiaUE5SUhWekxXVmhjM1F0TWdwaGQzTmZZV05qWlhOelgydGxlVjlwWkNBOUlFRlRTVUZKVDFOR1QwUk9UamRNV0UweE1FcEpDbUYzYzE5elpXTnlaWFJmWVdOalpYTnpYMnRsZVNBOUlIZEtZV3h5V0ZWMGJrWkZUVWt2U3pkTlJFVk9SeTlpVUhoU1ptbERXVVZHVlVORWJFVllNVUVLIiwiaWF0IjoxNTE2MjM5MDIyfQ.8gxviXEOuIBQk2LvTYHSf-wXVhnEKC3h4yM5nlOF4zA
+
+# A small secret at the end to make sure that as the other ones above shrink
+# when decoded, the positions are taken into consideration for overlaps
+c21hbGwtc2VjcmV0
+
+# This tests how it handles when the match bounds go outside the decoded value
+secret=ZGVjb2RlZC1zZWNyZXQtdmFsdWUwMA==
+# The above encoded again
+c2VjcmV0PVpHVmpiMlJsWkMxelpXTnlaWFF0ZG1Gc2RXVT0=
+
+# Confirm you can ignore on the decoded value
+password="bFJxQkstejVrZjQtcGxlYXNlLWlnbm9yZS1tZS1YLVhJSk0yUGRkdw=="
+
+# This tests that it can do hex encoded data
+secret=6465636F6465642D7365637265742D76616C756576484558
+
+# This tests that it can do percent encoded data
+## partial encoded data
+secret=decoded-%73%65%63%72%65%74-valuev2
+## scattered encoded
+secret=%64%65coded-%73%65%63%72%65%74-valuev3
+
+# Test multi levels of encoding where the source is a partal encoding
+# it is important that the bounds of the predecessors are properly
+# considered
+## single percent encoding in the middle of multi layer b64
+c2VjcmV0PVpHVmpiMl%4AsWkMxelpXTnlaWFF0ZG1Gc2RXVjJOQT09
+## single percent encoding at the beginning of hex
+secret%3d6465636F6465642D7365637265742D76616C75657635
+## multiple percent encodings in a single layer base64
+secret=ZGVjb2%52lZC1zZWNyZXQtdm%46sdWV4ODY=  # ends in x86
+## base64 encoded partially percent encoded value
+secret=ZGVjb2RlZC0lNzMlNjUlNjMlNzIlNjUlNzQtdmFsdWU=
+## one of the lines above that went through... a lot
+## and there's surrounding text around it
+Look at this value: %4EjMzMjU2NkE2MzZENTYzMDUwNTY3MDQ4%4eTY2RDcwNjk0RDY5NTUzMTRENkQ3ODYx%25%34%65TE3QTQ2MzY1NzZDNjQ0RjY1NTY3MDU5NTU1ODUyNkI2MjUzNTUzMDRFNkU0RTZCNTYzMTU1MzkwQQ== # isn't it crazy?
+## Multi percent encode two random characters close to the bounds of the base64
+## encoded data to make sure that the bounds are still correctly calculated
+secret=ZG%25%32%35%25%33%32%25%33%35%25%32%35%25%33%33%25%33%35%25%32%35%25%33%33%25%33%36%25%32%35%25%33%32%25%33%35%25%32%35%25%33%33%25%33%36%25%32%35%25%33%36%25%33%31%25%32%35%25%33%32%25%33%35%25%32%35%25%33%33%25%33%36%25%32%35%25%33%33%25%33%322RlZC1zZWNyZXQtd%25%36%64%25%34%36%25%37%33dWU=
+## The similar to the above but also touching the edge of the base64
+secret=%25%35%61%25%34%37%25%35%36jb2RlZC1zZWNyZXQtdmFsdWU%25%32%35%25%33%33%25%36%34
+## The similar to the above but also touching and overlapping the base64
+secret%3D%25%35%61%25%34%37%25%35%36jb2RlZC1zZWNyZXQtdmFsdWU%25%32%35%25%33%33%25%36%34
+"##
+
+priv const ENCODED_CONFIG: str = r##"# We want to be able to find this key regardless if it's b64 encoded or not
+[[rules]]
+  id = 'private-key'
+  description = 'Private Key'
+  regex = '''(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]*?-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----'''
+  tags = ['key', 'private']
+  keywords = [
+      '-----begin',
+  ]
+
+# This exists to test what would happen if a normal rule matched something that
+# also gets decoded. We don't want to break anyone's existing rules that might
+# be looking for specific segments of b64 encoded data.
+[[rules]]
+  id = 'b64-encoded-private-key'
+  description = 'Private Key'
+  regex = '''(?:LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t|0tLS0tQkVHSU4gUFJJVkFURSBLRVktLS0tL|tLS0tLUJFR0lOIFBSSVZBVEUgS0VZLS0tLS)[a-zA-Z0-9+\/]+={0,3}'''
+  tags = ['key', 'private']
+  keywords = [
+    'ls0tls1crudjtibquklwqvrfietfws0tls0t',
+    '0tls0tqkvhsu4gufjjvkfursblrvktls0tl',
+    'tls0tlujfr0loifbssvzbveugs0vzls0tls',
+  ]
+
+
+[[rules]]
+  id = 'aws-iam-unique-identifier'
+  description = 'AWS IAM Unique Identifier'
+  # The funky not group at the beginning consists of ascii ranges
+  regex = '''(?:^|[^!$-&\(-9<>-~])((?:A3T[A-Z0-9]|ACCA|ABIA|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16})\b'''
+  tags = ['aws', 'identifier']
+  entropy = 3.2
+  secretGroup = 1
+  keywords = [
+    'a3t',
+    'abia',
+    'acca',
+    'agpa',
+    'aida',
+    'aipa',
+    'akia',
+    'anpa',
+    'anva',
+    'aroa',
+    'asia',
+  ]
+
+[[rules]]
+  id = 'aws-secret-access-key'
+  description = 'AWS Secret Access Key'
+  regex = '''(?i)aws[\w\-]{0,32}[\'\"]?\s*?[:=\(]\s*?[\'\"]?([a-z0-9\/+]{40})\b'''
+  tags = ['aws', 'secret']
+  entropy = 4
+  secretGroup = 1
+  keywords = [
+    'aws',
+  ]
+
+[[rules]]
+  # Use a small one for making sure things shifting around are kept up with
+  # appropriately
+  id = 'small-secret'
+  description = 'Small Secret'
+  regex = '''\bsmall-secret\b'''
+  tags = ['small', 'secret']
+
+[[rules]]
+  # When the example value is decoded this will overlap and this is here to
+  # test that the location information is reported accurately when the match
+  # goes outside the bounds of the encoded value
+  id = 'overlapping'
+  description = 'Overlapping'
+  regex = '''secret=(decoded-secret-value\w*)'''
+  tags = ['overlapping']
+  secretGroup = 1
+
+# -----BEGIN REGEX TARGET DECODED MATCH PATTERNS-----
+[[rules]]
+  id = 'decoded-password-dont-ignore'
+  description = 'Make sure this would be detected with no allowlist'
+  regex = '''password\s*=\s*\"([^\"]+please-ignore-me[^\"]+)\"'''
+  tags = ['decode-ignore']
+  secretGroup = 1
+
+[[rules]]
+  id = 'decoded-password-ignore-secret'
+  description = 'Test ignore on decoded secrets: regexTarget = "secret"'
+  regex = '''password\s*=\s*\"([^\"]+please-ignore-me[^\"]+)\"'''
+  tags = ['decode-ignore']
+  secretGroup = 1
+
+  [[rules.allowlists]]
+    regexTarget = 'secret'
+    regexes = [
+      # The decoded segment that we are testing against
+      'please-ignore-me',
+    ]
+
+[[rules]]
+  id = 'decoded-password-ignore-match'
+  description = 'Test ignore on decoded secrets: regexTarget = "match"'
+  regex = '''password\s*=\s*\"([^\"]+please-ignore-me[^\"]+)\"'''
+  tags = ['decode-ignore']
+  secretGroup = 1
+
+  [[rules.allowlists]]
+    regexTarget = 'match'
+    regexes = [
+      # The decoded segment that we are testing against
+      'please-ignore-me',
+    ]
+
+[[rules]]
+  id = 'decoded-password-ignore-line'
+  description = 'Test ignore on decoded secrets: regexTarget = "line"'
+  regex = '''password\s*=\s*\"([^\"]+please-ignore-me[^\"]+)\"'''
+  tags = ['decode-ignore']
+  secretGroup = 1
+
+  [[rules.allowlists]]
+    regexTarget = 'line'
+    regexes = [
+      # The decoded segment that we are testing against
+      'please-ignore-me',
+    ]
+# -----END REGEX TARGET DECODED MATCH PATTERNS-----
+"##
+
+priv fn encoded_detector() -> Detector fails { bleak.config.ConfigError } {
+    provide { std.sys.MemFs } {
+        let cfg = bleak.config.load_text(ENCODED_CONFIG, "")?
+        Detector.new(cfg, Options { max_decode_depth: 8 })
+    }
+}
+
+
+priv struct ExpectedFinding {
+    priv rule_id: str = ""
+    priv description: str = ""
+    priv secret: str = ""
+    priv match_text: str = ""
+    priv line: str = ""
+    priv start_line: i64 = 0
+    priv end_line: i64 = 0
+    priv start_column: i64 = 0
+    priv end_column: i64 = 0
+    priv entropy: f32 = 0.0
+    priv tags: Vec<str> = []
+}
+
+priv fn encoded_expected() -> Vec<ExpectedFinding> {
+    [
+        ExpectedFinding {
+            rule_id: "private-key",
+            description: "Private Key",
+            secret: "-----BEGIN PRIVATE KEY-----\n135f/bRUBHrbHqLY/xS3I7Oth+8rgG+0tBwfMcbk05Sgxq6QUzSYIQAop+WvsTwk2sR+C38g0Mnb\nu+QDkg0spw==\n-----END PRIVATE KEY-----",
+            match_text: "-----BEGIN PRIVATE KEY-----\n135f/bRUBHrbHqLY/xS3I7Oth+8rgG+0tBwfMcbk05Sgxq6QUzSYIQAop+WvsTwk2sR+C38g0Mnb\nu+QDkg0spw==\n-----END PRIVATE KEY-----",
+            line: "\n-----BEGIN PRIVATE KEY-----\n135f/bRUBHrbHqLY/xS3I7Oth+8rgG+0tBwfMcbk05Sgxq6QUzSYIQAop+WvsTwk2sR+C38g0Mnb\nu+QDkg0spw==\n-----END PRIVATE KEY-----",
+            start_line: 2,
+            end_line: 5,
+            start_column: 2,
+            end_column: 26,
+            entropy: 5.350665,
+            tags: ["key", "private"],
+        },
+        ExpectedFinding {
+            rule_id: "b64-encoded-private-key",
+            description: "Private Key",
+            secret: "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCjQzNWYvYlJVQkhyYkhxTFkveFMzSTdPdGgrOHJnRyswdEJ3Zk1jYmswNVNneHE2UVV6U1lJUUFvcCtXdnNUd2syc1IrQzM4ZzBNbmIKdStRRGtnMHNwdz09Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K",
+            match_text: "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCjQzNWYvYlJVQkhyYkhxTFkveFMzSTdPdGgrOHJnRyswdEJ3Zk1jYmswNVNneHE2UVV6U1lJUUFvcCtXdnNUd2syc1IrQzM4ZzBNbmIKdStRRGtnMHNwdz09Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K",
+            line: "\nprivate_key: 'LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCjQzNWYvYlJVQkhyYkhxTFkveFMzSTdPdGgrOHJnRyswdEJ3Zk1jYmswNVNneHE2UVV6U1lJUUFvcCtXdnNUd2syc1IrQzM4ZzBNbmIKdStRRGtnMHNwdz09Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K'",
+            start_line: 8,
+            end_line: 8,
+            start_column: 16,
+            end_column: 207,
+            entropy: 5.3861146,
+            tags: ["key", "private"],
+        },
+        ExpectedFinding {
+            rule_id: "private-key",
+            description: "Private Key",
+            secret: "-----BEGIN PRIVATE KEY-----\n435f/bRUBHrbHqLY/xS3I7Oth+8rgG+0tBwfMcbk05Sgxq6QUzSYIQAop+WvsTwk2sR+C38g0Mnb\nu+QDkg0spw==\n-----END PRIVATE KEY-----",
+            match_text: "-----BEGIN PRIVATE KEY-----\n435f/bRUBHrbHqLY/xS3I7Oth+8rgG+0tBwfMcbk05Sgxq6QUzSYIQAop+WvsTwk2sR+C38g0Mnb\nu+QDkg0spw==\n-----END PRIVATE KEY-----",
+            line: "\nprivate_key: 'LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCjQzNWYvYlJVQkhyYkhxTFkveFMzSTdPdGgrOHJnRyswdEJ3Zk1jYmswNVNneHE2UVV6U1lJUUFvcCtXdnNUd2syc1IrQzM4ZzBNbmIKdStRRGtnMHNwdz09Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K'",
+            start_line: 8,
+            end_line: 8,
+            start_column: 16,
+            end_column: 207,
+            entropy: 5.350665,
+            tags: ["key", "private", "decoded:base64", "decode-depth:1"],
+        },
+        ExpectedFinding {
+            rule_id: "small-secret",
+            description: "Small Secret",
+            secret: "small-secret",
+            match_text: "small-secret",
+            line: "\nc21hbGwtc2VjcmV0",
+            start_line: 15,
+            end_line: 15,
+            start_column: 2,
+            end_column: 17,
+            entropy: 3.0849626,
+            tags: ["small", "secret", "decoded:base64", "decode-depth:1"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-value00",
+            match_text: "secret=decoded-secret-value00",
+            line: "\nsecret=ZGVjb2RlZC1zZWNyZXQtdmFsdWUwMA==",
+            start_line: 18,
+            end_line: 18,
+            start_column: 2,
+            end_column: 40,
+            entropy: 3.4428623,
+            tags: ["overlapping", "decoded:base64", "decode-depth:1"],
+        },
+        ExpectedFinding {
+            rule_id: "decoded-password-dont-ignore",
+            description: "Make sure this would be detected with no allowlist",
+            secret: "lRqBK-z5kf4-please-ignore-me-X-XIJM2Pddw",
+            match_text: "password=\"lRqBK-z5kf4-please-ignore-me-X-XIJM2Pddw\"",
+            line: "\npassword=\"bFJxQkstejVrZjQtcGxlYXNlLWlnbm9yZS1tZS1YLVhJSk0yUGRkdw==\"",
+            start_line: 23,
+            end_line: 23,
+            start_column: 2,
+            end_column: 68,
+            entropy: 4.5841837,
+            tags: ["decode-ignore", "decoded:base64", "decode-depth:1"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-valuevHEX",
+            match_text: "secret=decoded-secret-valuevHEX",
+            line: "\nsecret=6465636F6465642D7365637265742D76616C756576484558",
+            start_line: 26,
+            end_line: 26,
+            start_column: 2,
+            end_column: 56,
+            entropy: 3.6531072,
+            tags: ["overlapping", "decoded:hex", "decode-depth:1"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-valuev2",
+            match_text: "secret=decoded-secret-valuev2",
+            line: "\nsecret=decoded-%73%65%63%72%65%74-valuev2",
+            start_line: 30,
+            end_line: 30,
+            start_column: 2,
+            end_column: 42,
+            entropy: 3.4428623,
+            tags: ["overlapping", "decoded:percent", "decode-depth:1"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-valuev3",
+            match_text: "secret=decoded-secret-valuev3",
+            line: "\nsecret=%64%65coded-%73%65%63%72%65%74-valuev3",
+            start_line: 32,
+            end_line: 32,
+            start_column: 2,
+            end_column: 46,
+            entropy: 3.4428623,
+            tags: ["overlapping", "decoded:percent", "decode-depth:1"],
+        },
+        ExpectedFinding {
+            rule_id: "aws-iam-unique-identifier",
+            description: "AWS IAM Unique Identifier",
+            secret: "ASIAIOSFODNN7LXM10JI",
+            match_text: " ASIAIOSFODNN7LXM10JI",
+            line: "\neyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiY29uZmlnIjoiVzJSbFptRjFiSFJkQ25KbFoybHZiaUE5SUhWekxXVmhjM1F0TWdwaGQzTmZZV05qWlhOelgydGxlVjlwWkNBOUlFRlRTVUZKVDFOR1QwUk9UamRNV0UweE1FcEpDbUYzYzE5elpXTnlaWFJmWVdOalpYTnpYMnRsZVNBOUlIZEtZV3h5V0ZWMGJrWkZUVWt2U3pkTlJFVk9SeTlpVUhoU1ptbERXVVZHVlVORWJFVllNVUVLIiwiaWF0IjoxNTE2MjM5MDIyfQ.8gxviXEOuIBQk2LvTYHSf-wXVhnEKC3h4yM5nlOF4zA",
+            start_line: 11,
+            end_line: 11,
+            start_column: 39,
+            end_column: 344,
+            entropy: 3.6841838,
+            tags: ["aws", "identifier", "decoded:base64", "decode-depth:2"],
+        },
+        ExpectedFinding {
+            rule_id: "aws-secret-access-key",
+            description: "AWS Secret Access Key",
+            secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEFUCDlEX1A",
+            match_text: "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEFUCDlEX1A",
+            line: "\neyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiY29uZmlnIjoiVzJSbFptRjFiSFJkQ25KbFoybHZiaUE5SUhWekxXVmhjM1F0TWdwaGQzTmZZV05qWlhOelgydGxlVjlwWkNBOUlFRlRTVUZKVDFOR1QwUk9UamRNV0UweE1FcEpDbUYzYzE5elpXTnlaWFJmWVdOalpYTnpYMnRsZVNBOUlIZEtZV3h5V0ZWMGJrWkZUVWt2U3pkTlJFVk9SeTlpVUhoU1ptbERXVVZHVlVORWJFVllNVUVLIiwiaWF0IjoxNTE2MjM5MDIyfQ.8gxviXEOuIBQk2LvTYHSf-wXVhnEKC3h4yM5nlOF4zA",
+            start_line: 11,
+            end_line: 11,
+            start_column: 39,
+            end_column: 344,
+            entropy: 4.721928,
+            tags: ["aws", "secret", "decoded:base64", "decode-depth:2"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-value",
+            match_text: "secret=decoded-secret-value",
+            line: "\nc2VjcmV0PVpHVmpiMlJsWkMxelpXTnlaWFF0ZG1Gc2RXVT0=",
+            start_line: 20,
+            end_line: 20,
+            start_column: 2,
+            end_column: 49,
+            entropy: 3.3037016,
+            tags: ["overlapping", "decoded:base64", "decode-depth:2"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-valuev5",
+            match_text: "secret=decoded-secret-valuev5",
+            line: "\nsecret%3d6465636F6465642D7365637265742D76616C75657635",
+            start_line: 40,
+            end_line: 40,
+            start_column: 2,
+            end_column: 54,
+            entropy: 3.4428623,
+            tags: ["overlapping", "decoded:percent", "decoded:hex", "decode-depth:2"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-valuev4",
+            match_text: "secret=decoded-secret-valuev4",
+            line: "\nc2VjcmV0PVpHVmpiMl%4AsWkMxelpXTnlaWFF0ZG1Gc2RXVjJOQT09",
+            start_line: 38,
+            end_line: 38,
+            start_column: 2,
+            end_column: 55,
+            entropy: 3.4428623,
+            tags: ["overlapping", "decoded:percent", "decoded:base64", "decode-depth:3"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-valuex86",
+            match_text: "secret=decoded-secret-valuex86",
+            line: "\nsecret=ZGVjb2%52lZC1zZWNyZXQtdm%46sdWV4ODY=  # ends in x86",
+            start_line: 42,
+            end_line: 42,
+            start_column: 2,
+            end_column: 44,
+            entropy: 3.6381476,
+            tags: ["overlapping", "decoded:percent", "decoded:base64", "decode-depth:2"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-value",
+            match_text: "secret=decoded-secret-value",
+            line: "\nsecret=ZGVjb2RlZC0lNzMlNjUlNjMlNzIlNjUlNzQtdmFsdWU=",
+            start_line: 44,
+            end_line: 44,
+            start_column: 2,
+            end_column: 52,
+            entropy: 3.3037016,
+            tags: ["overlapping", "decoded:percent", "decoded:base64", "decode-depth:2"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-value",
+            match_text: "secret=decoded-secret-value",
+            line: "\nLook at this value: %4EjMzMjU2NkE2MzZENTYzMDUwNTY3MDQ4%4eTY2RDcwNjk0RDY5NTUzMTRENkQ3ODYx%25%34%65TE3QTQ2MzY1NzZDNjQ0RjY1NTY3MDU5NTU1ODUyNkI2MjUzNTUzMDRFNkU0RTZCNTYzMTU1MzkwQQ== # isn't it crazy?",
+            start_line: 47,
+            end_line: 47,
+            start_column: 22,
+            end_column: 177,
+            entropy: 3.3037016,
+            tags: ["overlapping", "decoded:percent", "decoded:hex", "decoded:base64", "decode-depth:7"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-value",
+            match_text: "secret=decoded-secret-value",
+            line: "\nsecret=ZG%25%32%35%25%33%32%25%33%35%25%32%35%25%33%33%25%33%35%25%32%35%25%33%33%25%33%36%25%32%35%25%33%32%25%33%35%25%32%35%25%33%33%25%33%36%25%32%35%25%33%36%25%33%31%25%32%35%25%33%32%25%33%35%25%32%35%25%33%33%25%33%36%25%32%35%25%33%33%25%33%322RlZC1zZWNyZXQtd%25%36%64%25%34%36%25%37%33dWU=",
+            start_line: 50,
+            end_line: 50,
+            start_column: 2,
+            end_column: 300,
+            entropy: 3.3037016,
+            tags: ["overlapping", "decoded:percent", "decoded:base64", "decode-depth:5"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-value",
+            match_text: "secret=decoded-secret-value",
+            line: "\nsecret=%25%35%61%25%34%37%25%35%36jb2RlZC1zZWNyZXQtdmFsdWU%25%32%35%25%33%33%25%36%34",
+            start_line: 52,
+            end_line: 52,
+            start_column: 2,
+            end_column: 86,
+            entropy: 3.3037016,
+            tags: ["overlapping", "decoded:percent", "decoded:base64", "decode-depth:4"],
+        },
+        ExpectedFinding {
+            rule_id: "overlapping",
+            description: "Overlapping",
+            secret: "decoded-secret-value",
+            match_text: "secret=decoded-secret-value",
+            line: "\nsecret%3D%25%35%61%25%34%37%25%35%36jb2RlZC1zZWNyZXQtdmFsdWU%25%32%35%25%33%33%25%36%34",
+            start_line: 54,
+            end_line: 54,
+            start_column: 2,
+            end_column: 88,
+            entropy: 3.3037016,
+            tags: ["overlapping", "decoded:percent", "decoded:base64", "decode-depth:4"],
+        },
+    ]
+}
+
+priv fn finding_key(f: bleak.Finding) -> str {
+    "${f.file}|${f.start_line}|${f.start_column}|${f.end_line}|${f.end_column}|${f.rule_id}|${f.secret}"
+}
+
+priv fn expected_key(f: ExpectedFinding) -> str {
+    "tmp.go|${f.start_line}|${f.start_column}|${f.end_line}|${f.end_column}|${f.rule_id}|${f.secret}"
+}
+
+priv fn entropy_close(a: f32, b: f32) -> bool {
+    let diff = if a > b { a - b } else { b - a }
+    diff <= 0.0001
+}
+
+priv fn assert_same_findings(got: Vec<bleak.Finding>, expected: Vec<ExpectedFinding>) {
+    assert got.len() == expected.len()
+    for i in 0..expected.len() {
+        let g = got[i]
+        let e = expected[i]
+        assert g.rule_id == e.rule_id
+        assert g.description == e.description
+        assert g.secret == e.secret
+        assert g.match_text == e.match_text
+        assert g.line == e.line
+        assert g.file == "tmp.go"
+        assert g.start_line == e.start_line
+        assert g.end_line == e.end_line
+        assert g.start_column == e.start_column
+        assert g.end_column == e.end_column
+        assert entropy_close(g.entropy, e.entropy)
+        assert g.tags.len() == e.tags.len()
+        for ti in 0..e.tags.len() {
+            assert g.tags[ti] == e.tags[ti]
+        }
+    }
+}
+
+test "detect encoded fragments like gitleaks" {
+    let d = encoded_detector()?
+    let sc = d.scratch()
+    let got = d.detect(bleak.Fragment { raw: ENCODED_TEST_VALUES, file_path: "tmp.go" }, mut sc)
+    let expected = encoded_expected()
+    got.sort_by { a, b => finding_key(a).cmp(finding_key(b)) }
+    expected.sort_by { a, b => expected_key(a).cmp(expected_key(b)) }
+    assert_same_findings(got, expected)
+}

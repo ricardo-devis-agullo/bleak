@@ -1,0 +1,271 @@
+namespace bleak.sources
+
+/// A file selected by directory walking. `path` is the path to read; for a followed
+/// symlink it is the resolved target and `symlink` is the link through which it was found.
+pub struct Target {
+    pub path: str
+    pub symlink: str = ""
+}
+
+/// Directory walking settings. `max_file_size` is in bytes, as gitleaks' internal
+/// `Files.MaxFileSize` is (the CLI fills it from megabytes).
+@derive(Copy)
+pub struct WalkOptions {
+    pub follow_symlinks: bool = false
+    pub max_file_size: u64 = 0
+}
+
+/// The selected targets plus non-fatal walk warnings. gitleaks logs these and continues.
+pub struct WalkReport {
+    pub targets: Vec<Target> = []
+    pub warnings: Vec<str> = []
+}
+
+/// File reading settings. Archive expansion is deliberately not implemented yet.
+@derive(Copy)
+pub struct FileOptions {
+    pub max_archive_depth: u64 = 0
+}
+
+/// The fragments read from one file plus a non-fatal open/read warning, if any.
+pub struct FragmentRead {
+    pub fragments: Vec<bleak.Fragment> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Walk `root` in lexical order like Go's `filepath.WalkDir`, returning scan targets.
+/// `std.sys.Fs.list` fits this port better than `pkg/walk`: the walk has gitleaks-specific
+/// symlink, size and global-allowlist decisions and must not follow `.gitignore` rules.
+pub fn walk(root: str, cfg: bleak.config.Config, options: WalkOptions) -> Vec<bleak.sources.Target> needs { std.sys.Fs } {
+    let report = walk_report(root, cfg, options)
+    report.targets
+}
+
+/// Walk `root`, keeping the warnings gitleaks would log.
+pub fn walk_report(root: str, cfg: bleak.config.Config, options: WalkOptions) -> WalkReport needs { std.sys.Fs } {
+    let report = WalkReport {}
+    walk_one(root, cfg, options, mut report)
+    report
+}
+
+priv fn walk_one(path: str, cfg: bleak.config.Config, options: WalkOptions, mut report: WalkReport) needs { std.sys.Fs } {
+    let st_res = try std.sys.Fs.lstat(path)
+    if st_res is .Err(e) {
+        if e.kind is .Denied {
+            report.warnings.push("skipping directory: permission denied: $path")
+        } else {
+            report.warnings.push("skipping: $path")
+        }
+        return
+    }
+    let .Ok(st) = st_res else { return }
+
+    if st.kind is .Dir {
+        if should_skip_path(cfg, path) {
+            return
+        }
+        let entries_res = try std.sys.Fs.list(path)
+        if entries_res is .Err(e) {
+            if e.kind is .Denied {
+                report.warnings.push("skipping directory: permission denied: $path")
+            } else {
+                report.warnings.push("skipping directory: could not list: $path")
+            }
+            return
+        }
+        let .Ok(entries) = entries_res else { return }
+        for entry in entries {
+            let child = std.path.normalize(std.path.join(path, entry.name))
+            walk_one(child, cfg, options, mut report)
+        }
+        return
+    }
+
+    if st.len == 0 {
+        return
+    }
+    if options.max_file_size > 0 && st.len > options.max_file_size {
+        report.warnings.push("skipping file: too large: $path")
+        return
+    }
+
+    let target_path = path.clone()
+    let symlink = ""
+    if st.kind is .Symlink {
+        if !options.follow_symlinks {
+            return
+        }
+        let .Some(real) = eval_symlinks_like_go(path) else {
+            report.warnings.push("skipping symlink: could not evaluate: $path")
+            return
+        }
+        let real_stat_res = try std.sys.Fs.lstat(real)
+        if real_stat_res is .Err(_) {
+            report.warnings.push("skipping symlink: could not evaluate: $path")
+            return
+        }
+        let .Ok(real_stat) = real_stat_res else { return }
+        if real_stat.kind is .Dir {
+            return
+        }
+        target_path = slash_path(real)
+        symlink = slash_path(path)
+    }
+
+    if should_skip_path(cfg, path) {
+        return
+    }
+    report.targets.push(Target { path: slash_path(target_path), symlink })
+}
+
+
+/// Resolve symlinks like Go's `filepath.EvalSymlinks`: absolute inputs become absolute
+/// canonical paths, while relative inputs stay relative when their links are relative.
+priv fn eval_symlinks_like_go(path: str) -> Option<str> needs { std.sys.Fs } {
+    if std.path.is_abs(path) {
+        let resolved = try std.sys.Fs.resolve(path)
+        match resolved {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+    } else {
+        eval_relative_symlinks(path, 0)
+    }
+}
+
+priv fn eval_relative_symlinks(path: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth >= 255 {
+        return .None
+    }
+    let pending = std.VecDeque.new<str>()
+    for part in path.split("/") {
+        pending.push_back(part.clone())
+    }
+    let out: Vec<str> = []
+    while pending.pop_front() is .Some(part) {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if out.len() > 0 && out[out.len() - 1] != ".." {
+                let _ = out.pop() ?? ""
+            } else {
+                out.push(part.clone())
+            }
+            continue
+        }
+        out.push(part.clone())
+        let current = join_relative(out)
+        let st_res = try std.sys.Fs.lstat(current)
+        let .Ok(st) = st_res else { return .None }
+        if st.kind is .Symlink {
+            let target_res = try std.sys.Fs.read_link(current)
+            let .Ok(target) = target_res else { return .None }
+            if target.is_empty() {
+                return .None
+            }
+            if std.path.is_abs(target) {
+                let resolved = try std.sys.Fs.resolve(path)
+                return match resolved {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => .None,
+                }
+            }
+            let _ = out.pop() ?? ""
+            let target_parts = target.split("/")
+            let i = target_parts.len()
+            while i > 0 {
+                i -= 1
+                pending.push_front(target_parts[i].clone())
+            }
+        }
+    }
+    .Some(join_relative(out))
+}
+
+priv fn join_relative(parts: Vec<str>) -> str {
+    if parts.len() == 0 {
+        return "."
+    }
+    std.text.join(parts, "/")
+}
+
+/// Read one target and split it into fragments. Open/read failures are warnings and
+/// produce no fragments, matching gitleaks' per-file behaviour.
+pub fn read_fragments_report(target: Target, options: FileOptions) -> FragmentRead needs { std.sys.Fs } {
+    // TODO: implement --max-archive-depth archive and decompressor expansion. Until then
+    // archive bytes follow the ordinary path and are normally skipped by the application/*
+    // binary check, as they are when gitleaks leaves archive scanning off.
+    let read = try std.sys.Fs.read(target.path)
+    match read {
+        .Err(e) => {
+            let out = FragmentRead {}
+            if e.kind is .Denied {
+                out.warnings.push("skipping file: permission denied: ${target.path}")
+            } else {
+                out.warnings.push("could not read file: ${target.path}")
+            }
+            out
+        }
+        .Ok(bytes) => FragmentRead { fragments: fragments_from_bytes(bytes, target.path, target.symlink) },
+    }
+}
+
+/// Read one target into scan fragments. This is the parallel-scanner-friendly API:
+/// independent targets can be distributed to workers and each call returns that file's fragments.
+pub fn read_fragments(target: Target, options: FileOptions) -> Vec<bleak.Fragment> needs { std.sys.Fs } {
+    let read = read_fragments_report(target, options)
+    read.fragments
+}
+
+/// Split bytes into the same 100 KB chunks as gitleaks' `File.fileFragments`.
+pub fn fragments_from_bytes(bytes: [u8], file_path: str, symlink_file: str) -> Vec<bleak.Fragment> {
+    let out: Vec<bleak.Fragment> = []
+    let pos: u64 = 0
+    let total_lines: u64 = 0
+    let (slash_file, slash_link, windows_file) = source_paths(file_path, symlink_file)
+    if bytes.len() > 0 && is_application_binary(bytes[0..std.num.min(DEFAULT_BUFFER_SIZE, bytes.len())]) {
+        return out
+    }
+    for range in chunk_ranges(bytes) {
+        let (start, end) = range
+        if start != pos {
+            break
+        }
+        let start_line = (total_lines + 1).to_i64()
+        let raw = bleak.sanitize_utf8(bytes[pos..end])
+        total_lines += count_byte(bytes[pos..end], '\n')
+        out.push(bleak.Fragment {
+            raw,
+            file_path: slash_file.clone(),
+            symlink_file: slash_link.clone(),
+            windows_file_path: windows_file.clone(),
+            start_line,
+        })
+        pos = end
+    }
+    out
+}
+
+/// Read standard input as one anonymous file source, with the same chunking.
+pub fn stdin_fragments() -> Vec<bleak.Fragment> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    fragments_from_bytes(bytes, "", "")
+}
+
+/// Slash-normalize a source path on Windows, matching gitleaks' fragment paths.
+priv fn slash_path(path: str) -> str {
+    if std.os.target() is .Windows {
+        path.replace("\\", "/")
+    } else {
+        path.clone()
+    }
+}
+
+priv fn source_paths(file_path: str, symlink_file: str) -> (str, str, str) {
+    if std.os.target() is .Windows {
+        (slash_path(file_path), slash_path(symlink_file), file_path.clone())
+    } else {
+        (file_path.clone(), symlink_file.clone(), "")
+    }
+}

@@ -1,0 +1,243 @@
+namespace bleak.sources
+
+priv fn git(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run(cmd)?
+}
+
+priv fn make_repo(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let repo = std.path.join(root, "repo")
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = git(repo, ["init", "-q", "."])?
+    let _ = git(repo, ["config", "user.email", "zricethezav@example.com"])?
+    let _ = git(repo, ["config", "user.name", "Zachary Rice"])?
+    let _ = git(repo, ["config", "commit.gpgsign", "false"])?
+    repo.clone()
+}
+
+priv fn commit_all(repo: str, message: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = git(repo, ["add", "-A"])?
+    let _ = git(repo, ["commit", "-qm", message.clone()])?
+}
+
+priv fn drain_scan(mut g: GitScan) -> Vec<bleak.Fragment> {
+    let out: Vec<bleak.Fragment> = []
+    loop {
+        let .Some(f) = g.next() else { break }
+        out.push(f)
+    }
+    out
+}
+
+test "git log streams one fragment per hunk with commit metadata" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = make_repo(t.path())?
+
+        std.sys.write_text(std.path.join(repo, "secrets.txt"), "line one\nline two\nAWS_KEY=AKIAIOSFODNN7EXAMPLE\n")?
+        commit_all(repo, "first commit")?
+        let _ = git(repo, ["commit", "--amend", "--no-edit", "--date", "2021-04-21T10:30:00-05:00", "-q"])?
+        std.sys.write_text(std.path.join(repo, "secrets.txt"), "line one\nline two changed\nAWS_KEY=AKIAIOSFODNN7EXAMPLE2\nmore\n")?
+        std.sys.write_text(std.path.join(repo, "bin.dat"), "binarydata")?
+        commit_all(repo, "second commit")?
+        let _ = git(repo, ["commit", "--amend", "--no-edit", "--date", "2021-04-22T12:00:00+02:00", "-q"])?
+
+        let cfg = bleak.config.load_text("", "")?
+        let scan = open_git_log(repo, cfg, bleak.RemoteInfo {}, "")?
+        let fragments = drain_scan(mut scan)
+        let outcome = scan.close()
+        assert outcome.error is .None
+
+        // bin.dat is text in this fixture; use real binary bytes to test skipping
+        assert fragments.len() == 3
+        // newest commit first: two files in commit 2, then one in commit 1
+        let bin = fragments[0]
+        assert bin.file_path == "bin.dat"
+        assert bin.raw == "binarydata"
+        assert bin.start_line == 1
+        assert !bin.commit_sha.is_empty()
+        if bin.commit_info is .Some(info) {
+            assert info.author_name == "Zachary Rice"
+            assert info.author_email == "zricethezav@example.com"
+            assert info.date == "2021-04-22T10:00:00Z"
+            assert info.message == "second commit"
+            assert info.author_name.len() > 0
+        } else {
+            assert false
+        }
+        let edited = fragments[1]
+        assert edited.file_path == "secrets.txt"
+        assert edited.raw == "line two changed\nAWS_KEY=AKIAIOSFODNN7EXAMPLE2\nmore\n"
+        assert edited.start_line == 2
+        let added = fragments[2]
+        assert added.file_path == "secrets.txt"
+        assert added.raw == "line one\nline two\nAWS_KEY=AKIAIOSFODNN7EXAMPLE\n"
+        assert added.start_line == 1
+        if added.commit_info is .Some(info) {
+            assert info.date == "2021-04-21T15:30:00Z"
+            assert info.message == "first commit"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "git log skips binary files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-gitbin")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = make_repo(t.path())?
+        // a NUL byte makes git treat the file as binary
+        let bytes: Vec<u8> = [0x62, 0x00, 0x69, 0x6E]
+        std.sys.Fs.write(std.path.join(repo, "bin.dat"), bytes)?
+        std.sys.write_text(std.path.join(repo, "text.txt"), "hello\n")?
+        commit_all(repo, "add files")?
+        let cfg = bleak.config.load_text("", "")?
+        let scan = open_git_log(repo, cfg, bleak.RemoteInfo {}, "")?
+        let fragments = drain_scan(mut scan)
+        let outcome = scan.close()
+        assert outcome.error is .None
+        assert fragments.len() == 1
+        assert fragments[0].file_path == "text.txt"
+    }
+}
+
+test "git diff unstaged and staged variants stream working tree changes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-gitdiff")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = make_repo(t.path())?
+        std.sys.write_text(std.path.join(repo, "f.txt"), "one\n")?
+        commit_all(repo, "base")?
+        std.sys.write_text(std.path.join(repo, "f.txt"), "one\ntwo\n")?
+
+        let cfg = bleak.config.load_text("", "")?
+        // unstaged: working tree vs index
+        let scan = open_git_diff(repo, cfg, bleak.RemoteInfo {}, false)?
+        let fragments = drain_scan(mut scan)
+        let outcome = scan.close()
+        assert outcome.error is .None
+        assert fragments.len() == 1
+        assert fragments[0].raw == "two\n"
+        assert fragments[0].start_line == 2
+        assert fragments[0].commit_sha.is_empty()
+        assert fragments[0].commit_info is .None
+
+        // staged: nothing staged yet -> no fragments; then stage and rescan
+        let scan2 = open_git_diff(repo, cfg, bleak.RemoteInfo {}, true)?
+        assert drain_scan(mut scan2).len() == 0
+        let outcome2 = scan2.close()
+        assert outcome2.error is .None
+
+        let _ = git(repo, ["add", "f.txt"])?
+        let scan3 = open_git_diff(repo, cfg, bleak.RemoteInfo {}, true)?
+        let staged_fragments = drain_scan(mut scan3)
+        let outcome3 = scan3.close()
+        assert outcome3.error is .None
+        assert staged_fragments.len() == 1
+        assert staged_fragments[0].raw == "two\n"
+    }
+}
+
+test "git log with user log opts honors commit ranges" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-gitopts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = make_repo(t.path())?
+        std.sys.write_text(std.path.join(repo, "f.txt"), "one\n")?
+        commit_all(repo, "c1")?
+        std.sys.write_text(std.path.join(repo, "f.txt"), "one\ntwo\n")?
+        commit_all(repo, "c2")?
+        std.sys.write_text(std.path.join(repo, "f.txt"), "one\ntwo\nthree\n")?
+        commit_all(repo, "c3")?
+
+        let cfg = bleak.config.load_text("", "")?
+        let scan = open_git_log(repo, cfg, bleak.RemoteInfo {}, "HEAD~1..HEAD")?
+        let fragments = drain_scan(mut scan)
+        let outcome = scan.close()
+        assert outcome.error is .None
+        assert fragments.len() == 1
+        assert fragments[0].raw == "three\n"
+        if fragments[0].commit_info is .Some(info) {
+            assert info.message == "c3"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "git scan of a non-repo reports stderr as an error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-gitbad")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "not-a-repo")
+        std.sys.Fs.make_dir_all(dir)?
+        let cfg = bleak.config.load_text("", "")?
+        let scan = open_git_log(dir, cfg, bleak.RemoteInfo {}, "")?
+        let fragments = drain_scan(mut scan)
+        let outcome = scan.close()
+        assert fragments.len() == 0
+        assert outcome.error is .Some(_)
+    }
+}
+
+test "allowlisted commits are skipped entirely" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-gitallow")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = make_repo(t.path())?
+        std.sys.write_text(std.path.join(repo, "f.txt"), "secret\n")?
+        commit_all(repo, "c1")?
+        let sha_out = git(repo, ["rev-parse", "HEAD"])?
+        let sha = sha_out.stdout.trim()
+        let cfg = bleak.config.load_text("[[allowlists]]\ncommits = ['''${sha}''']\n", "")?
+        let scan = open_git_log(repo, cfg, bleak.RemoteInfo {}, "")?
+        assert drain_scan(mut scan).len() == 0
+        let outcome = scan.close()
+        assert outcome.error is .None
+    }
+}
+
+test "remote info rewrites ssh urls and detects github" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-gitremote")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = make_repo(t.path())?
+        std.sys.write_text(std.path.join(repo, "f.txt"), "x\n")?
+        commit_all(repo, "c1")?
+
+        // no remote: platform becomes NoPlatform and url is empty
+        let none = remote_info(.Unknown, repo)
+        assert none.platform is .NoPlatform
+        assert none.url.is_empty()
+
+        let _ = git(repo, ["remote", "add", "origin", "git@github.com:gitleaks/gitleaks.git"])?
+        let info = remote_info(.Unknown, repo)
+        assert info.platform is .GitHub
+        assert info.url == "https://github.com/gitleaks/gitleaks"
+
+        // explicit platform is kept even for unknown hosts
+        let _ = git(repo, ["remote", "set-url", "origin", "https://user@git.example.com/org/repo.git"])?
+        let kept = remote_info(.GitLab, repo)
+        assert kept.platform is .GitLab
+        assert kept.url == "https://git.example.com/org/repo"
+    }
+}
+
+test "ssh remote parsing handles ports and suffixes" {
+    assert parse_ssh_remote("git@github.com:gitleaks/gitleaks.git") == .Some(("github.com", "gitleaks/gitleaks.git"))
+    assert parse_ssh_remote("git@example.com:2222/org/repo") == .Some(("example.com", "org/repo"))
+    assert parse_ssh_remote("https://github.com/x/y") == .None
+    assert rewrite_remote_url("git@github.com:gitleaks/gitleaks.git") == "https://github.com/gitleaks/gitleaks"
+    assert rewrite_remote_url("https://user:pw@gitlab.com/org/repo.git") == "https://gitlab.com/org/repo"
+    assert host_of_url("https://GitHub.com:443/org/repo") == "github.com"
+    assert platform_from_host("codeberg.org") is .Gitea
+    assert platform_from_host("dev.azure.com") is .AzureDevOps
+    assert platform_from_host("example.com") is .Unknown
+}

@@ -1,0 +1,37 @@
+namespace bleak.detect
+
+priv fn default_detector() -> Detector fails { bleak.config.ConfigError } {
+    Detector.new(bleak.config.load_default()?, Options {})
+}
+
+test "finds an AWS access key with gitleaks' location numbering" {
+    let d = default_detector()?
+    let sc = d.scratch()
+    let fr = bleak.Fragment { raw: "line one\naws_key = AKIALALEMEL33243OLIA\n", file_path: "a.txt" }
+    let got = d.detect(fr, mut sc)
+    assert got.len() == 1
+    let f = got[0]
+    assert f.rule_id == "aws-access-token"
+    assert f.secret == "AKIALALEMEL33243OLIA"
+    assert f.start_line == 1 && f.end_line == 1
+    assert f.start_column == 12 && f.end_column == 31
+    assert f.line == "\naws_key = AKIALALEMEL33243OLIA"
+}
+
+test "gitleaks:allow and path allowlists skip findings" {
+    let d = default_detector()?
+    let sc = d.scratch()
+    let allow = bleak.Fragment { raw: "k = AKIALALEMEL33243OLIA # gitleaks:allow" }
+    assert d.detect(allow, mut sc).len() == 0
+    let lock = bleak.Fragment { raw: "k = AKIALALEMEL33243OLIA", file_path: "web/package-lock.json" }
+    assert d.detect(lock, mut sc).len() == 0
+}
+
+test "generic findings yield to specific rules on the same line" {
+    let d = default_detector()?
+    let sc = d.scratch()
+    let fr = bleak.Fragment { raw: "github_token = \"ghp_1234567890abcdefghijABCDEFGHIJ123456\"" }
+    let got = d.detect(fr, mut sc)
+    assert got.len() == 1
+    assert got[0].rule_id == "github-pat"
+}

@@ -1,0 +1,353 @@
+namespace bleak.sources
+
+/// How a git scan was produced.
+@derive(Copy, std.Eq)
+pub enum GitMode {
+    /// `git log -p -U0 --full-history --all --diff-filter=tuxdb` (or user log opts).
+    Log
+    /// `git diff -U0 --no-ext-diff .` — gitleaks `protect`.
+    Diff
+    /// `git diff -U0 --no-ext-diff --staged .` — gitleaks `protect --staged`.
+    Staged
+}
+
+/// The result of closing a git scan: stderr classified like gitleaks' `listenForStdErr`.
+pub struct GitScanOutcome {
+    /// Benign git housekeeping lines that gitleaks only warns about.
+    pub warnings: Vec<str> = []
+    /// Non-benign stderr output, if any — upstream fails the scan with "stderr is not empty".
+    pub error: Option<str> = .None
+    /// The process exit status text, for diagnostics.
+    pub status: str = ""
+}
+
+/// A streaming git source. `next` yields fragments as the patch is parsed, so huge
+/// histories never sit in memory; `close` reaps the process and reports stderr.
+/// Archives in binary blobs are out of scope: binary files are skipped (TODO).
+pub struct GitScan {
+    priv child: std.sys.IoChild
+    priv parser: PatchParser
+    priv cfg: bleak.config.Config
+    priv remote: bleak.RemoteInfo
+    priv pending: std.VecDeque<bleak.Fragment> = std.VecDeque.new()
+    priv stdout_eof: bool = false
+    priv exhausted: bool = false
+    priv read_error: bool = false
+}
+
+/// Open `git log` streaming from `repo`. With empty `log_opts` the command is
+/// `git -C repo log -p -U0 --full-history --all --diff-filter=tuxdb`; otherwise the
+/// options are split on spaces and appended, exactly like gitleaks' `NewGitLogCmd`.
+pub fn open_git_log(repo: str, cfg: bleak.config.Config, remote: bleak.RemoteInfo, log_opts: str) -> GitScan needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, clean_repo_path(repo))
+    std.sys.arg(mut cmd, "log")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "-U0")
+    if log_opts.is_empty() {
+        std.sys.arg(mut cmd, "--full-history")
+        std.sys.arg(mut cmd, "--all")
+        std.sys.arg(mut cmd, "--diff-filter=tuxdb")
+    } else {
+        for opt in log_opts.split(" ") {
+            std.sys.arg(mut cmd, opt)
+        }
+    }
+    spawn_scan(cmd, cfg, remote)?
+}
+
+/// Open the `git diff` variant gitleaks uses for `protect` (`staged` adds `--staged`).
+pub fn open_git_diff(repo: str, cfg: bleak.config.Config, remote: bleak.RemoteInfo, staged: bool) -> GitScan needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, clean_repo_path(repo))
+    std.sys.arg(mut cmd, "diff")
+    std.sys.arg(mut cmd, "-U0")
+    std.sys.arg(mut cmd, "--no-ext-diff")
+    if staged {
+        std.sys.arg(mut cmd, "--staged")
+    }
+    std.sys.arg(mut cmd, ".")
+    spawn_scan(cmd, cfg, remote)?
+}
+
+priv fn clean_repo_path(repo: str) -> str { std.path.normalize(repo) }
+
+priv fn spawn_scan(cmd: std.sys.Command, cfg: bleak.config.Config, remote: bleak.RemoteInfo) -> GitScan needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    GitScan { child, parser: PatchParser.new(), cfg: cfg.clone(), remote: remote.clone() }
+}
+
+/// The next fragment of the scan, or `.None` when the stream is done.
+pub fn GitScan.next(mut g: GitScan) -> Option<bleak.Fragment> {
+    loop {
+        if g.pending.pop_front() is .Some(f) {
+            return .Some(f)
+        }
+        if g.exhausted {
+            return .None
+        }
+        match g.parser.next_file() {
+            .File { file } => {
+                for frag in file_fragments(file, g.cfg, g.remote) {
+                    g.pending.push_back(frag.clone())
+                }
+            }
+            .NeedInput => {
+                if !pull_stdout(mut g) {
+                    return .None
+                }
+            }
+            .Done => g.exhausted = true,
+        }
+    }
+}
+
+/// Read more stdout into the parser. False means the scan is broken or finished
+/// with nothing left to do.
+priv fn pull_stdout(mut g: GitScan) -> bool {
+    if g.stdout_eof {
+        return false
+    }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let n = std.sys.IoChild.read_stdout_some(mut g.child, mut chunk) ?? 0
+    if n == 0 {
+        g.stdout_eof = true
+        g.parser.finish()
+        return true
+    }
+    g.parser.feed(chunk)
+    true
+}
+
+/// Reap the git process and classify its stderr like gitleaks' `listenForStdErr`.
+pub fn GitScan.close(move g: GitScan) -> GitScanOutcome needs { std.sys.Process } {
+    let GitScan { child, .. } = move g
+    let out = GitScanOutcome {}
+    let closed = try std.sys.IoChild.close(move child)
+    match closed {
+        .Err(_) => {
+            out.error = .Some("could not wait for git process")
+        }
+        .Ok(output) => {
+            out.status = "${output.status}"
+            for line in output.stderr.split("\n") {
+                if line.trim().is_empty() {
+                    continue
+                }
+                if benign_git_stderr(line) {
+                    out.warnings.push(line.clone())
+                } else {
+                    out.error = .Some("stderr is not empty")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The stderr lines upstream downgrades to warnings: rename-limit and auto-gc notices.
+priv fn benign_git_stderr(line: str) -> bool {
+    line.contains("exhaustive rename detection was skipped") ||
+        line.contains("inexact rename detection was skipped") ||
+        line.contains("you may want to set your diff.renameLimit") ||
+        line.contains("See \"git help gc\" for manual housekeeping") ||
+        line.contains("Auto packing the repository in background for optimum performance")
+}
+
+/// Convert one parsed file into fragments exactly like gitleaks' `Git.Fragments`:
+/// deletions skipped, binary files skipped (archives are out of scope), commits on the
+/// global allowlist skipped, one fragment per hunk holding only the added lines.
+priv fn file_fragments(f: DiffFile, cfg: bleak.config.Config, remote: bleak.RemoteInfo) -> Vec<bleak.Fragment> {
+    let out: Vec<bleak.Fragment> = []
+    if f.is_delete || f.is_binary {
+        return out
+    }
+    let sha = ""
+    let info: Option<bleak.CommitInfo> = .None
+    if f.header is .Some(h) {
+        sha = h.sha.clone()
+        for a in cfg.allowlists {
+            if a.commit_allowed(sha) {
+                return out
+            }
+        }
+        info = .Some(bleak.CommitInfo {
+            author_name: h.author_name.clone(),
+            author_email: h.author_email.clone(),
+            date: h.date_rfc3339.clone(),
+            message: h.message(),
+            remote: remote.clone(),
+        })
+    }
+    for frag in f.text_fragments {
+        out.push(bleak.Fragment {
+            raw: frag.raw_added(),
+            file_path: f.new_name.clone(),
+            commit_sha: sha.clone(),
+            start_line: frag.new_position,
+            commit_info: clone_commit_info(info),
+        })
+    }
+    out
+}
+
+priv fn clone_commit_info(info: Option<bleak.CommitInfo>) -> Option<bleak.CommitInfo> {
+    match info {
+        .Some(i) => .Some(i.clone()),
+        .None => .None,
+    }
+}
+
+// ---- remote and platform detection, ported from upstream sources/git.go + cmd/scm ----
+
+/// Build the remote info gitleaks uses for finding links: query the repo's first remote,
+/// rewrite ssh URLs to https, strip credentials and the `.git` suffix and detect the platform.
+pub fn remote_info(platform: bleak.Platform, source: str) -> bleak.RemoteInfo needs { std.sys.Process } {
+    if platform is .NoPlatform {
+        return bleak.RemoteInfo { platform }
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "ls-remote")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "--get-url")
+    if source != "." {
+        std.sys.in_dir(mut cmd, source)
+    }
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output) = result else {
+        return bleak.RemoteInfo { platform: .NoPlatform }
+    }
+    let url = output.stdout.trim()
+    if url.is_empty() {
+        return bleak.RemoteInfo { platform: .NoPlatform }
+    }
+    let rewritten = rewrite_remote_url(url)
+    let host = host_of_url(rewritten)
+    let detected = if platform is .Unknown { platform_from_host(host) } else { platform }
+    bleak.RemoteInfo { platform: detected, url: rewritten }
+}
+
+/// ssh-style `git@host:path` remotes become `https://host/path`; the `.git` suffix goes.
+priv fn rewrite_remote_url(url: str) -> str {
+    let ssh = parse_ssh_remote(url)
+    let base = if ssh is .Some((host, path)) {
+        "https://${host}/${path}"
+    } else {
+        strip_url_userinfo(url)
+    }
+    base.strip_suffix(".git") ?? base.clone()
+}
+
+/// Parse `git@host:[port/]path` — the ssh remote syntax (not a URL).
+priv fn parse_ssh_remote(url: str) -> Option<(str, str)> {
+    if !url.starts_with("git@") || url.contains("://") {
+        return .None
+    }
+    let rest = url["git@".len()..]
+    let colon_r: Option<u64> = try rest.find(":")
+    let .Some(colon) = colon_r else { return .None }
+    let host = rest[..colon].clone()
+    if host.is_empty() {
+        return .None
+    }
+    let hb: [u8] = host
+    for c in hb {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !ok {
+            return .None
+        }
+    }
+    let path = rest[colon + 1..].clone()
+    // an optional numeric port followed by a slash is dropped
+    let slash_r: Option<u64> = try path.find("/")
+    if slash_r is .Some(slash) {
+        let head = path[..slash]
+        if all_digits(head) {
+            return .Some((host, path[slash + 1..].clone()))
+        }
+    }
+    if path.is_empty() {
+        return .None
+    }
+    .Some((host, path))
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b: [u8] = s
+    for c in b {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Remove `user@` or `user:pass@` before the host of a URL.
+priv fn strip_url_userinfo(url: str) -> str {
+    let scheme_r: Option<u64> = try url.find("://")
+    let .Some(scheme) = scheme_r else { return url.clone() }
+    let after = url[scheme + 3..].clone()
+    let slash_r: Option<u64> = try after.find("/")
+    let authority = match slash_r {
+        .Some(idx) => after[..idx].clone(),
+        .None => after.clone(),
+    }
+    let at_r: Option<u64> = try authority.find("@")
+    match at_r {
+        .Some(at) => {
+            let hostpart = authority[at + 1..]
+            let rest = match slash_r {
+                .Some(idx) => after[idx..].clone(),
+                .None => "",
+            }
+            "${url[..scheme + 3]}${hostpart}${rest}"
+        }
+        .None => url.clone(),
+    }
+}
+
+/// The lowercased host name of a URL, without credentials or port.
+priv fn host_of_url(url: str) -> str {
+    let scheme_r: Option<u64> = try url.find("://")
+    let .Some(scheme) = scheme_r else { return "" }
+    let after = url[scheme + 3..].clone()
+    let slash_r: Option<u64> = try after.find("/")
+    let authority = match slash_r {
+        .Some(idx) => after[..idx].clone(),
+        .None => after.clone(),
+    }
+    // drop any leftover userinfo, then the port
+    let at_r: Option<u64> = try authority.find("@")
+    let hostport = match at_r {
+        .Some(at) => authority[at + 1..].clone(),
+        .None => authority.clone(),
+    }
+    let colon_r: Option<u64> = try hostport.find(":")
+    let host = match colon_r {
+        .Some(cpos) => hostport[..cpos].clone(),
+        .None => hostport.clone(),
+    }
+    bleak.config.ascii_lower(host)
+}
+
+/// The SCM platform for a host name, ported from upstream `platformFromHost`.
+pub fn platform_from_host(host: str) -> bleak.Platform {
+    if host == "github.com" {
+        .GitHub
+    } else if host == "gitlab.com" {
+        .GitLab
+    } else if host == "dev.azure.com" || host == "visualstudio.com" {
+        .AzureDevOps
+    } else if host == "gitea.com" || host == "code.forgejo.org" || host == "codeberg.org" {
+        .Gitea
+    } else if host == "bitbucket.org" {
+        .Bitbucket
+    } else {
+        .Unknown
+    }
+}

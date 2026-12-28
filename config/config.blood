@@ -1,0 +1,364 @@
+namespace bleak.config
+
+/// Whether every check of an allowlist must pass (`And`) or any one of them (`Or`).
+@derive(Copy, std.Eq, std.Show)
+pub enum Condition {
+    Or
+    And
+}
+
+/// Which text an allowlist's regexes look at.
+@derive(Copy, std.Eq, std.Show)
+pub enum RegexTarget {
+    Secret
+    Match
+    Line
+}
+
+/// A configuration that cannot be used, with a message in gitleaks' words.
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub msg: str
+}
+
+/// Things that are not secrets: commits, paths, content regexes and stopwords.
+pub struct Allowlist {
+    pub description: str = ""
+    pub condition: Condition = .Or
+    /// Lowercased, trimmed and deduplicated commit SHAs.
+    pub commits: Set<str> = []
+    pub paths: Vec<str> = []
+    pub regex_target: RegexTarget = .Secret
+    pub regexes: Vec<str> = []
+    /// Lowercased and deduplicated, in first-seen order.
+    pub stopwords: Vec<str> = []
+    /// All `paths` joined into one `(?:a|b)` pattern as gitleaks does, or one matcher per path
+    /// when the joined pattern is too big for the engine.
+    pub path_matchers: Vec<regex.Matcher> = []
+    pub regex_matchers: Vec<regex.Matcher> = []
+}
+
+/// A composite rule's dependency on another rule.
+@derive(Copy)
+pub struct Required {
+    pub rule_index: u64
+    /// `-1` when unset.
+    pub within_lines: i64 = -1
+    pub within_columns: i64 = -1
+}
+
+/// One detection rule.
+pub struct Rule {
+    pub id: str
+    pub description: str = ""
+    pub entropy: f64 = 0.0
+    pub secret_group: u64 = 0
+    pub regex_source: str = ""
+    pub regex: Option<regex.Matcher> = .None
+    /// For gitleaks' semi-generic rules `[\w.-]{0,N}?CORE`: CORE compiled alone, which the DFA can
+    /// run where the bounded prefix would force the slower Pike VM, and N.
+    pub core: Option<regex.Matcher> = .None
+    pub core_prefix: u64 = 0
+    pub path_source: str = ""
+    pub path: Option<regex.Matcher> = .None
+    pub tags: Vec<str> = []
+    /// Lowercased keywords; empty means the rule runs on every fragment.
+    pub keywords: Vec<str> = []
+    pub allowlists: Vec<Allowlist> = []
+    pub required: Vec<Required> = []
+    pub required_ids: Vec<str> = []
+    pub skip_report: bool = false
+    /// Whether the rule id contains "generic", for de-duplication.
+    pub is_generic: bool = false
+}
+
+/// How a configuration extends another one.
+pub struct Extend {
+    pub path: str = ""
+    pub url: str = ""
+    pub use_default: bool = false
+    pub disabled_rules: Vec<str> = []
+}
+
+/// A loaded, validated configuration.
+pub struct Config {
+    pub title: str = ""
+    pub description: str = ""
+    /// The file the configuration came from, which scans skip.
+    pub path: str = ""
+    pub min_version: str = ""
+    pub extend: Extend = Extend {}
+    /// Rules in report order (gitleaks' `OrderedRules`).
+    pub rules: Vec<Rule> = []
+    pub allowlists: Vec<Allowlist> = []
+}
+
+/// The index of rule `id` in `c.rules`.
+pub fn Config.rule_index(c: Config, id: str) -> Option<u64> {
+    for i in 0..c.rules.len() {
+        if c.rules[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Every distinct lowercased keyword of every rule, in first-seen order.
+pub fn Config.keywords(c: Config) -> Vec<str> {
+    let seen: Set<str> = []
+    let out: Vec<str> = []
+    for r in c.rules {
+        for k in r.keywords {
+            if seen.insert(k.clone()) {
+                out.push(k.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Compile `pattern` with Go's ASCII classes, falling back to the Pike VM when the DFA is too big.
+pub fn compile_regex(pattern: str) -> regex.Matcher fails { ConfigError } {
+    let tables = regex.ascii()
+    let pattern = go_syntax(pattern)
+    regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions {}) catch {
+        _ => regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions { budget: .Runtime }) catch {
+            e => fail ConfigError { msg: "error parsing regexp `$pattern`: $e" }
+        }
+    }
+}
+
+/// Regexes compiled when bleak was built (`precompiled.blood`), found by their source text.
+pub struct Precompiled {
+    priv index: Map<str, u64> = Map.new()
+}
+
+/// The patterns of the embedded default configuration.
+pub fn Precompiled.defaults() -> Precompiled {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..PRECOMPILED_SOURCES.len() {
+        index.insert(PRECOMPILED_SOURCES[i].clone(), i)
+    }
+    Precompiled { index }
+}
+
+/// `compile_regex(pattern)`, from the build-time table when the pattern is in it.
+pub fn Precompiled.compile(p: Precompiled, pattern: str) -> regex.Matcher fails { ConfigError } {
+    if p.index.lookup(pattern) is .Some(i) {
+        if precompiled(i) is .Some(m) {
+            return m
+        }
+    }
+    compile_regex(pattern)?
+}
+
+/// Split gitleaks' semi-generic shape `(?i)[\w.-]{0,N}?REST` into `(?i)REST` and N. A second
+/// prefix right inside a leading `(?i:` group (`[\w.-]{0,N}?(?i:[\w.-]{0,M}?REST`) is folded in
+/// too: the class is the same either way, so the prefixes add up to N + M.
+pub fn split_semi_generic(src: str) -> Option<(str, u64)> {
+    let flag = src.starts_with("(?i)")
+    let body_at: u64 = if flag { 4 } else { 0 }
+    let v: view str = src[body_at..]
+    let .Some((n, after)) = strip_prefix(v, 0) else { return .None }
+    let total = n
+    let rest_at = after
+    let core = if flag { "(?i)" } else { "" }
+    if v[rest_at..].starts_with("(?i:") {
+        if strip_prefix(v, rest_at + 4) is .Some((m, after2)) {
+            total += m
+            core.push("(?i:")
+            rest_at = after2
+        }
+    }
+    let rest: view str = v[rest_at..]
+    let b: [u8] = rest
+    if b.len() == 0 || b[0] == '?' || b[0] == '*' || b[0] == '+' || b[0] == '{' {
+        return .None
+    }
+    core.push(rest)
+    .Some((core, total))
+}
+
+/// Parse `[\w.-]{0,N}` or `[\w.-]{0,N}?` at byte `at`: N and the index after it.
+priv fn strip_prefix(v: view str, at: u64) -> Option<(u64, u64)> {
+    let head = "[\\w.-]{0,"
+    if !v[at..].starts_with(head) {
+        return .None
+    }
+    let b: [u8] = v
+    let i = at + head.len()
+    let n: u64 = 0
+    let digits: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        n = n * 10 + (b[i] - '0').to_u64()
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || i >= b.len() || b[i] != '}' {
+        return .None
+    }
+    i += 1
+    if i < b.len() && b[i] == '?' {
+        i += 1
+    }
+    .Some((n, i))
+}
+
+test "semi-generic split" {
+    assert split_semi_generic("(?i)[\\w.-]{0,50}?(?:lob)x") == .Some(("(?i)(?:lob)x", 50))
+    assert split_semi_generic("[\\w.-]{0,12}abc") == .Some(("abc", 12))
+    assert split_semi_generic("(?i)abc").is_none()
+    assert split_semi_generic("[\\w.-]{0,50}?(?i:[\\w.-]{0,50}?(?:okta)x)y") == .Some(("(?i:(?:okta)x)y", 100))
+}
+
+/// `(?:a|b|c)`, exactly as gitleaks' `joinRegexOr` builds it.
+pub fn join_or(patterns: Vec<str>) -> str {
+    let s = "(?:"
+    for i in 0..patterns.len() {
+        if i > 0 {
+            s.push("|")
+        }
+        s.push(patterns[i])
+    }
+    s.push(")")
+    s
+}
+
+/// The patterns `compile_any` compiles for `patterns`: one matches somewhere iff gitleaks' joined
+/// `join_or(patterns)` does. The join itself would run on the Pike VM (too big for a DFA, and
+/// gitleaks' `(?:^|/)x` path idiom mixes anchors), so each pattern stands alone, with
+/// `(?:^|/)x` split into `^x` and `/x`. One quirk of the join is kept: Go scopes a `(?i)` to the
+/// enclosing group, so in the join it also applies to every later alternative; `(?i:...)` says
+/// so explicitly. Patterns with any other inline flag keep the plain join.
+pub fn any_parts(patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let icase = false
+    for p in patterns {
+        let flagged = p.starts_with("(?i)")
+        let body: str = if flagged { tail(p, 4) } else { p.clone() }
+        if has_inline_flag(body) {
+            return [join_or(patterns)]
+        }
+        icase = icase || flagged
+        let open = if icase { "(?i:" } else { "(?:" }
+        if body.starts_with("(?:^|/)") {
+            let rest = tail(body, 7)
+            out.push("$open^$rest)")
+            out.push("$open/$rest)")
+        } else {
+            out.push("$open$body)")
+        }
+    }
+    out
+}
+
+priv fn tail(s: str, from: u64) -> str {
+    let v: view str = s[from..]
+    v.to_owned()
+}
+
+/// Whether `s` sets an inline flag (`(?i)`, `(?-s:`, ...) rather than opening a plain or named group.
+priv fn has_inline_flag(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i + 2 < b.len() {
+        if b[i] == '\\' {
+            i += 2
+            continue
+        }
+        if b[i] == '(' && b[i + 1] == '?' {
+            let c = b[i + 2]
+            if c != ':' && c != 'P' && c != '<' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+test "allowlist patterns stand alone with the join's flags" {
+    let parts = any_parts(["a\\.toml", "(?i)\\.png$", "(?:^|/)node_modules(?:/.*)?$", "^x"])
+    assert parts == ["(?:a\\.toml)", "(?i:\\.png$)", "(?i:^node_modules(?:/.*)?$)", "(?i:/node_modules(?:/.*)?$)", "(?i:^x)"]
+    assert any_parts(["a(?s:.)b", "c"]) == ["(?:a(?s:.)b|c)"]
+}
+
+/// Compile `patterns` as `any_parts` splits them, or one matcher each when one is refused.
+pub fn compile_any(pre: Precompiled, patterns: Vec<str>) -> Vec<regex.Matcher> fails { ConfigError } {
+    let out: Vec<regex.Matcher> = []
+    if patterns.len() == 0 {
+        return out
+    }
+    for alt in any_parts(patterns) {
+        let joined = try pre.compile(alt)
+        if joined is .Ok(m) {
+            out.push(m)
+        } else {
+            out.clear()
+            for p in patterns {
+                out.push(pre.compile(p)?)
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Whether any of `ms` matches anywhere in `text`.
+pub fn matches_anywhere(ms: Vec<regex.Matcher>, text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for m in ms {
+        if regex.is_match(m, text) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the commit is allowed.
+pub fn Allowlist.commit_allowed(a: Allowlist, commit: str) -> bool {
+    if commit.is_empty() || a.commits.len() == 0 {
+        return false
+    }
+    a.commits.contains(ascii_lower(commit))
+}
+
+pub fn Allowlist.path_allowed(a: Allowlist, path: str) -> bool { matches_anywhere(a.path_matchers, path) }
+
+pub fn Allowlist.regex_allowed(a: Allowlist, text: str) -> bool { matches_anywhere(a.regex_matchers, text) }
+
+/// The first stopword contained in `secret` (case-insensitively), or `.None`.
+pub fn Allowlist.stopword_in(a: Allowlist, secret: str) -> Option<str> {
+    if secret.is_empty() || a.stopwords.len() == 0 {
+        return .None
+    }
+    let lower = ascii_lower(secret)
+    for w in a.stopwords {
+        if lower.contains(w) {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+/// ASCII-lowercase `s`.
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let has_upper = false
+    for c in b {
+        if c >= 'A' && c <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for c in b {
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}

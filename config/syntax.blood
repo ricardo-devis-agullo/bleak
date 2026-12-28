@@ -1,0 +1,112 @@
+namespace bleak.config
+
+/// Rewrite Go `regexp` syntax that pkg/regex reads differently. Go reads a `{` that does not open
+/// a valid `{n}`, `{n,}` or `{n,m}` bound, and any `}` outside one, as a literal brace.
+pub fn go_syntax(pattern: str) -> str {
+    let b: [u8] = pattern
+    if !pattern.contains("{") && !pattern.contains("}") {
+        return pattern.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let i: u64 = 0
+    let in_class = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            out.push_byte(c)
+            out.push_byte(b[i + 1])
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == '[' && i + 1 < b.len() && b[i + 1] == ':' {
+                let close = find_from(b, ":]", i + 2)
+                if close > i {
+                    out.push_bytes(b[i..close + 2])
+                    i = close + 2
+                    continue
+                }
+            }
+            if c == ']' { in_class = false }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            out.push_byte(c)
+            i += 1
+            if i < b.len() && b[i] == '^' {
+                out.push_byte('^')
+                i += 1
+            }
+            if i < b.len() && b[i] == ']' {
+                out.push_byte(']')
+                i += 1
+            }
+            continue
+        }
+        if c == '{' {
+            let end = bound_end(b, i)
+            if end > i {
+                out.push_bytes(b[i..end + 1])
+                i = end + 1
+                continue
+            }
+            out.push_str("\\{")
+            i += 1
+            continue
+        }
+        if c == '}' {
+            out.push_str("\\}")
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? pattern.clone()
+}
+
+/// The index of the `}` closing a valid repetition bound opened at `at`, or `at` when there is none.
+priv fn bound_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let digits: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || i >= b.len() {
+        return at
+    }
+    if b[i] == '}' {
+        return i
+    }
+    if b[i] != ',' {
+        return at
+    }
+    i += 1
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+    }
+    if i < b.len() && b[i] == '}' { i } else { at }
+}
+
+priv fn find_from(b: [u8], needle: str, from: u64) -> u64 {
+    let n: [u8] = needle
+    let i = from
+    while i + n.len() <= b.len() {
+        if b[i..i + n.len()] == n {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+test "go literal braces are escaped" {
+    assert go_syntax("a{2,3}b{4}") == "a{2,3}b{4}"
+    assert go_syntax("\\$?{{[^}]+}}") == "\\$?\\{\\{[^}]+\\}\\}"
+    assert go_syntax("x{,3}") == "x\\{,3\\}"
+    assert go_syntax("[[:alnum:]]{3}") == "[[:alnum:]]{3}"
+}

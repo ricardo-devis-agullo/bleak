@@ -1,0 +1,280 @@
+namespace bleak.report
+
+/// A report cannot be written or a baseline cannot be read, with a message in gitleaks' words.
+@derive(std.Eq, std.Show)
+pub struct ReportError {
+    pub msg: str
+}
+
+/// Start a new JSON line at `depth` copies of `unit`.
+pub fn json_newline(mut out: std.bytes.Bytes, depth: u64, unit: str) {
+    out.push_byte('\n')
+    for _i in 0..depth {
+        out.push_str(unit)
+    }
+}
+
+/// Append `s` as a JSON string with encoding/json's default HTML escaping.
+pub fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 {
+            if c == '"' || c == '\\' {
+                out.push_byte('\\')
+                out.push_byte(c)
+            } else if c == '\x08' {
+                out.push_str("\\b")
+            } else if c == '\x0c' {
+                out.push_str("\\f")
+            } else if c == '\n' {
+                out.push_str("\\n")
+            } else if c == '\r' {
+                out.push_str("\\r")
+            } else if c == '\t' {
+                out.push_str("\\t")
+            } else if c < 0x20 || c == '<' || c == '>' || c == '&' {
+                out.push_str("\\u00")
+                out.push_byte(hex_digit(c / 16))
+                out.push_byte(hex_digit(c % 16))
+            } else {
+                out.push_byte(c)
+            }
+            i += 1
+        } else if c == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) {
+            out.push_str(if b[i + 2] == 0xa8 { "\\u2028" } else { "\\u2029" })
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// A string field at `depth`, followed by a comma when `comma`.
+pub fn json_field_str(mut out: std.bytes.Bytes, depth: u64, unit: str, key: str, value: str, comma: bool) {
+    json_newline(mut out, depth, unit)
+    push_json_string(mut out, key)
+    out.push_str(": ")
+    push_json_string(mut out, value)
+    if comma { out.push_byte(',') }
+}
+
+/// An integer field at `depth`, followed by a comma when `comma`.
+pub fn json_field_i64(mut out: std.bytes.Bytes, depth: u64, unit: str, key: str, value: i64, comma: bool) {
+    json_newline(mut out, depth, unit)
+    push_json_string(mut out, key)
+    out.push_str(": ")
+    out.push_i64(value)
+    if comma { out.push_byte(',') }
+}
+
+/// A float32 field at `depth`, followed by a comma when `comma`.
+pub fn json_field_f32(mut out: std.bytes.Bytes, depth: u64, unit: str, key: str, value: f32, comma: bool) {
+    json_newline(mut out, depth, unit)
+    push_json_string(mut out, key)
+    out.push_str(": ")
+    out.push_str(format_f32_json(value))
+    if comma { out.push_byte(',') }
+}
+
+/// Open an object-valued field.
+pub fn json_open_object_field(mut out: std.bytes.Bytes, depth: u64, unit: str, key: str) {
+    json_newline(mut out, depth, unit)
+    push_json_string(mut out, key)
+    out.push_str(": {")
+}
+
+/// Write the field name and `[` for a non-empty array-valued field.
+pub fn json_open_array_field(mut out: std.bytes.Bytes, depth: u64, unit: str, key: str) {
+    json_newline(mut out, depth, unit)
+    push_json_string(mut out, key)
+    out.push_str(": [")
+}
+
+/// Close an object at `depth`.
+pub fn json_close_object(mut out: std.bytes.Bytes, depth: u64, unit: str) {
+    json_newline(mut out, depth, unit)
+    out.push_byte('}')
+}
+
+/// Close a non-empty array at `depth`.
+pub fn json_close_array(mut out: std.bytes.Bytes, depth: u64, unit: str) {
+    json_newline(mut out, depth, unit)
+    out.push_byte(']')
+}
+
+/// Append a finding object exactly as encoding/json marshals gitleaks' report.Finding.
+pub fn push_finding_json(mut out: std.bytes.Bytes, f: bleak.Finding, depth: u64, unit: str) {
+    out.push_byte('{')
+    json_field_str(mut out, depth + 1, unit, "RuleID", f.rule_id, true)
+    json_field_str(mut out, depth + 1, unit, "Description", f.description, true)
+    json_field_i64(mut out, depth + 1, unit, "StartLine", f.start_line, true)
+    json_field_i64(mut out, depth + 1, unit, "EndLine", f.end_line, true)
+    json_field_i64(mut out, depth + 1, unit, "StartColumn", f.start_column, true)
+    json_field_i64(mut out, depth + 1, unit, "EndColumn", f.end_column, true)
+    json_field_str(mut out, depth + 1, unit, "Match", f.match_text, true)
+    json_field_str(mut out, depth + 1, unit, "Secret", f.secret, true)
+    json_field_str(mut out, depth + 1, unit, "File", f.file, true)
+    json_field_str(mut out, depth + 1, unit, "SymlinkFile", f.symlink_file, true)
+    json_field_str(mut out, depth + 1, unit, "Commit", f.commit, true)
+    if !f.link.is_empty() {
+        json_field_str(mut out, depth + 1, unit, "Link", f.link, true)
+    }
+    json_field_f32(mut out, depth + 1, unit, "Entropy", f.entropy, true)
+    json_field_str(mut out, depth + 1, unit, "Author", f.author, true)
+    json_field_str(mut out, depth + 1, unit, "Email", f.email, true)
+    json_field_str(mut out, depth + 1, unit, "Date", f.date, true)
+    json_field_str(mut out, depth + 1, unit, "Message", f.message, true)
+    json_newline(mut out, depth + 1, unit)
+    push_json_string(mut out, "Tags")
+    out.push_str(": ")
+    if f.tags.len() == 0 {
+        out.push_str("[]")
+    } else {
+        out.push_byte('[')
+        for i in 0..f.tags.len() {
+            json_newline(mut out, depth + 2, unit)
+            push_json_string(mut out, f.tags[i])
+            if i + 1 < f.tags.len() { out.push_byte(',') }
+        }
+        json_close_array(mut out, depth + 1, unit)
+    }
+    out.push_byte(',')
+    json_field_str(mut out, depth + 1, unit, "Fingerprint", f.fingerprint, false)
+    json_close_object(mut out, depth, unit)
+}
+
+/// Write the JSON report, byte-identical to gitleaks' JsonReporter.
+pub fn write_json(findings: Vec<bleak.Finding>, mut out: std.bytes.Bytes) fails { ReportError } {
+    check_finite_entropy(findings)?
+    if findings.len() == 0 {
+        out.push_str("[]\n")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..findings.len() {
+        json_newline(mut out, 1, " ")
+        push_finding_json(mut out, findings[i], 1, " ")
+        if i + 1 < findings.len() { out.push_byte(',') }
+    }
+    json_newline(mut out, 0, " ")
+    out.push_str("]\n")
+}
+
+/// encoding/json refuses non-finite numbers before writing a report value.
+pub fn check_finite_entropy(findings: Vec<bleak.Finding>) fails { ReportError } {
+    for f in findings {
+        if std.f32.is_nan(f.entropy) {
+            fail ReportError { msg: "json: unsupported value: NaN" }
+        }
+        if std.f32.is_infinite(f.entropy) {
+            if f.entropy < 0.0 {
+                fail ReportError { msg: "json: unsupported value: -Inf" }
+            }
+            fail ReportError { msg: "json: unsupported value: +Inf" }
+        }
+    }
+}
+
+/// Format a finite float32 exactly as encoding/json does: strconv's shortest
+/// round-trip digits, fixed notation for `1e-6 <= abs(x) < 1e21`, and no `.0`.
+pub fn format_f32_json(x: f32) -> str {
+    let s = std.json.encode(x)
+    go_float32_layout(s)
+}
+
+priv fn go_float32_layout(s: str) -> str {
+    let b: [u8] = s
+    let epos = b.len()
+    for i in 0..b.len() {
+        if b[i] == 'e' || b[i] == 'E' {
+            epos = i
+            break
+        }
+    }
+    if epos == b.len() {
+        if b.len() >= 2 && b[b.len() - 2] == '.' && b[b.len() - 1] == '0' {
+            return ascii_slice(s, 0, b.len() - 2)
+        }
+        return s.clone()
+    }
+
+    let exp = parse_exponent(s, epos + 1)
+    if exp < -6 || exp >= 21 {
+        return s.clone()
+    }
+
+    let start = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
+    let integer_digits: u64 = 0
+    let dot_at: u64 = 0
+    let i = start
+    while i < epos && b[i] != '.' {
+        integer_digits += 1
+        i += 1
+    }
+    if i < epos && b[i] == '.' {
+        dot_at = i
+    }
+    let digit_count = if dot_at == 0 { integer_digits } else { epos - 1 - start }
+    let point = integer_digits.to_i64() + exp
+    let bytes = std.bytes.Bytes.with_capacity(b.len() + 24)
+    if start == 1 { bytes.push_byte('-') }
+    if point <= 0 {
+        bytes.push_str("0.")
+        let n = (-point).to_u64()
+        for _z in 0..n { bytes.push_byte('0') }
+        push_mantissa_digits(mut bytes, b, start, epos)
+    } else if point.to_u64() >= digit_count {
+        push_mantissa_digits(mut bytes, b, start, epos)
+        let n = point.to_u64() - digit_count
+        for _z in 0..n { bytes.push_byte('0') }
+    } else {
+        push_mantissa_digits_split(mut bytes, b, start, epos, point.to_u64())
+    }
+    bytes.to_str() ?? "0"
+}
+
+priv fn push_mantissa_digits(mut out: std.bytes.Bytes, b: [u8], start: u64, end: u64) {
+    for i in start..end {
+        if b[i] != '.' { out.push_byte(b[i]) }
+    }
+}
+
+priv fn push_mantissa_digits_split(mut out: std.bytes.Bytes, b: [u8], start: u64, end: u64, point: u64) {
+    let seen: u64 = 0
+    for i in start..end {
+        if b[i] == '.' { continue }
+        if seen == point { out.push_byte('.') }
+        out.push_byte(b[i])
+        seen += 1
+    }
+}
+
+priv fn parse_exponent(s: str, at: u64) -> i64 {
+    let b: [u8] = s
+    let i = at
+    let neg = false
+    if i < b.len() && (b[i] == '+' || b[i] == '-') {
+        neg = b[i] == '-'
+        i += 1
+    }
+    let n: i64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        n = n * 10 + (b[i] - '0').to_i64()
+        i += 1
+    }
+    if neg { -n } else { n }
+}
+
+priv fn ascii_slice(s: str, lo: u64, hi: u64) -> str {
+    let v: view str = s[lo..hi]
+    v.to_owned()
+}

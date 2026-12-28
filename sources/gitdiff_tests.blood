@@ -1,0 +1,242 @@
+namespace bleak.sources
+
+const SAMPLE_LOG: str = r##"commit da06a6220c53015586b3a477519ce04dee73a3bc
+Author: Zachary Rice <zricethezav@example.com>
+Date:   Thu Apr 22 12:00:00 2021 +0200
+
+    second commit
+
+diff --git a/bin.dat b/bin.dat
+new file mode 100644
+index 0000000..731e575
+Binary files /dev/null and b/bin.dat differ
+diff --git a/secrets.txt b/secrets.txt
+index a05b091..e579d0f 100644
+--- a/secrets.txt
++++ b/secrets.txt
+@@ -2,2 +2,3 @@ line one
+-line two
+-AWS_KEY=AKIAIOSFODNN7EXAMPLE
++line two changed
++AWS_KEY=AKIAIOSFODNN7EXAMPLE2
++more
+
+commit d5eaa9762b8558195969656e83069fd686b5ae86
+Author: Zachary Rice <zricethezav@example.com>
+Date:   Wed Apr 21 10:30:00 2021 -0500
+
+    first commit
+    
+    with a body line
+
+diff --git a/secrets.txt b/secrets.txt
+new file mode 100644
+index 0000000..a05b091
+--- /dev/null
++++ b/secrets.txt
+@@ -0,0 +1,3 @@
++line one
++line two
++AWS_KEY=AKIAIOSFODNN7EXAMPLE
+"##;
+
+priv fn parse_all(text: str) -> Vec<DiffFile> {
+    let p = PatchParser.new()
+    p.feed(text)
+    p.finish()
+    drain_parser(mut p)
+}
+
+priv fn drain_parser(mut p: PatchParser) -> Vec<DiffFile> {
+    let out: Vec<DiffFile> = []
+    loop {
+        match p.next_file() {
+            .File { file } => out.push(file),
+            .NeedInput => break,
+            .Done => break,
+        }
+    }
+    out
+}
+
+test "git log patch parses files commits and hunks" {
+    let files = parse_all(SAMPLE_LOG)
+    assert files.len() == 3
+
+    let bin = files[0]
+    assert bin.new_name == "bin.dat"
+    assert bin.is_new
+    assert bin.is_binary
+    assert bin.text_fragments.len() == 0
+    if bin.header is .Some(h) {
+        assert h.sha == "da06a6220c53015586b3a477519ce04dee73a3bc"
+        assert h.author_name == "Zachary Rice"
+        assert h.author_email == "zricethezav@example.com"
+        assert h.date_rfc3339 == "2021-04-22T10:00:00Z"
+        assert h.message() == "second commit"
+    } else {
+        assert false
+    }
+
+    let edited = files[1]
+    assert edited.new_name == "secrets.txt"
+    assert !edited.is_new
+    assert !edited.is_binary
+    assert edited.text_fragments.len() == 1
+    let frag = edited.text_fragments[0]
+    assert frag.new_position == 2
+    assert frag.comment == "line one"
+    assert frag.raw_added() == "line two changed\nAWS_KEY=AKIAIOSFODNN7EXAMPLE2\nmore\n"
+
+    let added = files[2]
+    assert added.is_new
+    assert added.text_fragments.len() == 1
+    assert added.text_fragments[0].new_position == 1
+    assert added.text_fragments[0].raw_added() == "line one\nline two\nAWS_KEY=AKIAIOSFODNN7EXAMPLE\n"
+    if added.header is .Some(h) {
+        assert h.sha == "d5eaa9762b8558195969656e83069fd686b5ae86"
+        assert h.date_rfc3339 == "2021-04-21T15:30:00Z"
+        assert h.title == "first commit"
+        assert h.body == "with a body line"
+        assert h.message() == "first commit\n\nwith a body line"
+    } else {
+        assert false
+    }
+}
+
+test "byte-by-byte feeding parses the same files as one shot" {
+    let p = PatchParser.new()
+    let bytes: [u8] = SAMPLE_LOG
+    let files: Vec<DiffFile> = []
+    let i: u64 = 0
+    let guard: u64 = 0
+    while i < bytes.len() {
+        p.feed(bytes[i..i + 1])
+        i += 1
+        loop {
+            match p.next_file() {
+                .File { file } => files.push(file),
+                .NeedInput => break,
+                .Done => break,
+            }
+            guard += 1
+            if guard > 100000 {
+                break
+            }
+        }
+    }
+    p.finish()
+    for f in drain_parser(mut p) {
+        files.push(f.clone())
+    }
+    assert files.len() == 3
+    assert files[1].new_name == "secrets.txt"
+    assert files[2].text_fragments[0].raw_added() == "line one\nline two\nAWS_KEY=AKIAIOSFODNN7EXAMPLE\n"
+}
+
+test "git diff output without commits has no header metadata" {
+    let text = r##"diff --git a/app.py b/app.py
+index 5716ca5..7601807 100644
+--- a/app.py
++++ b/app.py
+@@ -1 +1 @@
+-old
++new
+"##;
+    let files = parse_all(text)
+    assert files.len() == 1
+    assert files[0].header is .None
+    assert files[0].text_fragments[0].raw_added() == "new\n"
+    assert files[0].text_fragments[0].new_position == 1
+}
+
+test "deleted files and no-newline markers parse" {
+    let text = r##"diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+index 5716ca5..0000000
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+\ No newline at end of file
+diff --git a/kept.txt b/kept.txt
+new file mode 100644
+index 0000000..7601807
+--- /dev/null
++++ b/kept.txt
+@@ -0,0 +1 @@
++no newline"##;
+    let full = "${text}\n\\ No newline at end of file\n"
+    let files = parse_all(full)
+    assert files.len() == 2
+    assert files[0].is_delete
+    assert files[0].old_name == "gone.txt"
+    assert files[1].is_new
+    assert files[1].new_name == "kept.txt"
+    assert files[1].text_fragments[0].raw_added() == "no newline"
+}
+
+test "renames copies and quoted names parse" {
+    let text = r##"diff --git a/old name.txt b/new name.txt
+similarity index 90%
+rename from old name.txt
+rename to new name.txt
+diff --git "a/we\303\244rd.txt" "b/we\303\244rd.txt"
+index 5716ca5..7601807 100644
+--- "a/we\303\244rd.txt"
++++ "b/we\303\244rd.txt"
+@@ -1 +1 @@
+-x
++y
+"##;
+    let files = parse_all(text)
+    assert files.len() == 2
+    assert files[0].is_rename
+    assert files[0].old_name == "old name.txt"
+    assert files[0].new_name == "new name.txt"
+    assert files[0].text_fragments.len() == 0
+    assert files[1].new_name == "weärd.txt"
+    assert files[1].text_fragments[0].raw_added() == "y\n"
+}
+
+test "merge commit blocks without diffs produce no files" {
+    let text = r##"commit aaa111
+Merge: bbb ccc
+Author: A U Thor <a@example.com>
+Date:   Thu Apr 22 12:00:00 2021 +0200
+
+    merge branch
+
+commit ddd222
+Author: A U Thor <a@example.com>
+Date:   Thu Apr 22 13:00:00 2021 +0200
+
+    real change
+
+diff --git a/f.txt b/f.txt
+index 5716ca5..7601807 100644
+--- a/f.txt
++++ b/f.txt
+@@ -1 +1 @@
+-x
++y
+"##;
+    let files = parse_all(text)
+    assert files.len() == 1
+    if files[0].header is .Some(h) {
+        assert h.sha == "ddd222"
+        assert h.date_rfc3339 == "2021-04-22T11:00:00Z"
+    } else {
+        assert false
+    }
+}
+
+test "date formats used by git log options parse to utc rfc3339" {
+    assert parse_patch_date("Thu Apr 22 12:00:00 2021 +0200") == .Some("2021-04-22T10:00:00Z")
+    assert parse_patch_date("2021-04-22 12:00:00 +0200") == .Some("2021-04-22T10:00:00Z")
+    assert parse_patch_date("2021-04-22T12:00:00+02:00") == .Some("2021-04-22T10:00:00Z")
+    assert parse_patch_date("2021-04-22") == .Some("2021-04-22T00:00:00Z")
+    assert parse_patch_date("Thu, 22 Apr 2021 12:00:00 +0200") == .Some("2021-04-22T10:00:00Z")
+    assert parse_patch_date("1619085600") == .Some("2021-04-22T10:00:00Z")
+    assert parse_patch_date("1619085600 +0200") == .Some("2021-04-22T10:00:00Z")
+}

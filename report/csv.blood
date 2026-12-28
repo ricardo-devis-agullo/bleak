@@ -1,0 +1,89 @@
+namespace bleak.report
+
+/// Write the CSV report, byte-identical to gitleaks' CsvReporter.
+pub fn write_csv(findings: Vec<bleak.Finding>, mut out: std.bytes.Bytes) {
+    if findings.len() == 0 {
+        return
+    }
+    let link = !findings[0].link.is_empty()
+    out.push_str("RuleID,Commit,File,SymlinkFile,Secret,Match,StartLine,EndLine,StartColumn,EndColumn,Author,Message,Date,Email,Fingerprint,Tags")
+    if link { out.push_str(",Link") }
+    out.push_byte('\n')
+    for f in findings {
+        push_csv_field(mut out, f.rule_id)
+        out.push_byte(',')
+        push_csv_field(mut out, f.commit)
+        out.push_byte(',')
+        push_csv_field(mut out, f.file)
+        out.push_byte(',')
+        push_csv_field(mut out, f.symlink_file)
+        out.push_byte(',')
+        push_csv_field(mut out, f.secret)
+        out.push_byte(',')
+        push_csv_field(mut out, f.match_text)
+        out.push_byte(',')
+        push_csv_field(mut out, std.text.show(f.start_line))
+        out.push_byte(',')
+        push_csv_field(mut out, std.text.show(f.end_line))
+        out.push_byte(',')
+        push_csv_field(mut out, std.text.show(f.start_column))
+        out.push_byte(',')
+        push_csv_field(mut out, std.text.show(f.end_column))
+        out.push_byte(',')
+        push_csv_field(mut out, f.author)
+        out.push_byte(',')
+        push_csv_field(mut out, f.message)
+        out.push_byte(',')
+        push_csv_field(mut out, f.date)
+        out.push_byte(',')
+        push_csv_field(mut out, f.email)
+        out.push_byte(',')
+        push_csv_field(mut out, f.fingerprint)
+        out.push_byte(',')
+        push_csv_field(mut out, std.text.join(f.tags, " "))
+        if link {
+            out.push_byte(',')
+            push_csv_field(mut out, f.link)
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// Append one field using encoding/csv's quoting rule for the default comma.
+pub fn push_csv_field(mut out: std.bytes.Bytes, field: str) {
+    if !csv_needs_quotes(field) {
+        out.push_str(field)
+        return
+    }
+    let b: [u8] = field
+    out.push_byte('"')
+    for c in b {
+        if c == '"' { out.push_byte('"') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+}
+
+priv fn csv_needs_quotes(field: str) -> bool {
+    if field.is_empty() {
+        return false
+    }
+    if field == "\\." {
+        return true
+    }
+    let b: [u8] = field
+    for c in b {
+        if c == '\n' || c == '\r' || c == '"' || c == ',' {
+            return true
+        }
+    }
+    let d = std.text.decode_char(field, 0)
+    is_go_space(d.c)
+}
+
+/// `unicode.IsSpace`, used by encoding/csv for a field's first rune.
+pub fn is_go_space(c: u32) -> bool {
+    c == 0x09 || c == 0x0a || c == 0x0b || c == 0x0c || c == 0x0d || c == 0x20 ||
+        c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}

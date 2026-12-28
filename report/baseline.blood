@@ -1,0 +1,166 @@
+namespace bleak.report
+
+/// encoding/json null into a primitive is a no-op; other values must have the target type.
+priv fn baseline_assign_string(mut target: str, value: std.json.Cursor) fails { std.json.Bad } {
+    if !(value.kind()? is .Null) {
+        target = value.as_str()?
+    }
+}
+
+priv fn baseline_assign_i64(mut target: i64, value: std.json.Cursor) fails { std.json.Bad } {
+    if !(value.kind()? is .Null) {
+        target = value.as_i64()?
+    }
+}
+
+priv fn baseline_f32_value(value: std.json.Cursor) -> f32 fails { std.json.Bad, std.Malformed } {
+    let raw = value.raw()?
+    let x = std.num.parse_f32_bytes(raw)?
+    let bits = std.f32.to_bits(x)
+    if (bits & std.f32.INF) == std.f32.INF {
+        // strconv.ParseFloat(..., 32), used by encoding/json, rejects overflow.
+        fail std.Malformed { at: raw.len() }
+    }
+    x
+}
+
+priv fn baseline_assign_f32(mut target: f32, value: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    if !(value.kind()? is .Null) {
+        target = baseline_f32_value(value)?
+    }
+}
+
+priv fn baseline_tags_value(value: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if value.kind()? is .Null { return out }
+    let elems = value
+    loop {
+        match elems.next_elem()? {
+            .Some(v) => {
+                if v.kind()? is .Null {
+                    // A null array element unmarshals into the zero string.
+                    out.push("")
+                } else {
+                    out.push(v.as_str()?)
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn baseline_apply_field(mut f: bleak.Finding, field: std.json.Field) fails { std.json.Bad, std.Malformed } {
+    let key = field.key_str()?
+    let value = field.value
+    if std.text.eq_fold(key, "ruleid") {
+        baseline_assign_string(mut f.rule_id, value)?
+    } else if std.text.eq_fold(key, "description") {
+        baseline_assign_string(mut f.description, value)?
+    } else if std.text.eq_fold(key, "startline") {
+        baseline_assign_i64(mut f.start_line, value)?
+    } else if std.text.eq_fold(key, "endline") {
+        baseline_assign_i64(mut f.end_line, value)?
+    } else if std.text.eq_fold(key, "startcolumn") {
+        baseline_assign_i64(mut f.start_column, value)?
+    } else if std.text.eq_fold(key, "endcolumn") {
+        baseline_assign_i64(mut f.end_column, value)?
+    } else if std.text.eq_fold(key, "match") {
+        baseline_assign_string(mut f.match_text, value)?
+    } else if std.text.eq_fold(key, "secret") {
+        baseline_assign_string(mut f.secret, value)?
+    } else if std.text.eq_fold(key, "file") {
+        baseline_assign_string(mut f.file, value)?
+    } else if std.text.eq_fold(key, "symlinkfile") {
+        baseline_assign_string(mut f.symlink_file, value)?
+    } else if std.text.eq_fold(key, "commit") {
+        baseline_assign_string(mut f.commit, value)?
+    } else if std.text.eq_fold(key, "link") {
+        baseline_assign_string(mut f.link, value)?
+    } else if std.text.eq_fold(key, "entropy") {
+        baseline_assign_f32(mut f.entropy, value)?
+    } else if std.text.eq_fold(key, "author") {
+        baseline_assign_string(mut f.author, value)?
+    } else if std.text.eq_fold(key, "email") {
+        baseline_assign_string(mut f.email, value)?
+    } else if std.text.eq_fold(key, "date") {
+        baseline_assign_string(mut f.date, value)?
+    } else if std.text.eq_fold(key, "message") {
+        baseline_assign_string(mut f.message, value)?
+    } else if std.text.eq_fold(key, "tags") {
+        f.tags = baseline_tags_value(value)?
+    } else if std.text.eq_fold(key, "fingerprint") {
+        baseline_assign_string(mut f.fingerprint, value)?
+    }
+}
+
+priv fn baseline_finding(c: std.json.Cursor) -> bleak.Finding fails { std.json.Bad, std.Malformed } {
+    let f = bleak.Finding { rule_id: "" }
+    if c.kind()? is .Null { return f }
+    let fields = c
+    loop {
+        match fields.next_field()? {
+            .Some(field) => baseline_apply_field(mut f, field)?,
+            .None => break,
+        }
+    }
+    f
+}
+
+priv fn parse_baseline_json(text: str) -> Vec<bleak.Finding> fails { std.json.Bad, std.Malformed } {
+    // Validate the complete document first: Cursor's element loop stops at the
+    // closing bracket, while encoding/json also rejects trailing garbage.
+    let _ = std.json.decode_value_bytes(text, 10000)?
+    let c = std.json.Cursor.new(text)
+    let out: Vec<bleak.Finding> = []
+    if c.kind()? is .Null { return out }
+    loop {
+        match c.next_elem()? {
+            .Some(x) => out.push(baseline_finding(x)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Parse a gitleaks JSON report as baseline findings. `path` is only used in the error text.
+pub fn load_baseline_text(text: str, path: str) -> Vec<bleak.Finding> fails { ReportError } {
+    parse_baseline_json(text) catch {
+        _ => fail ReportError { msg: "the format of the file $path is not supported" }
+    }
+}
+
+/// Load a gitleaks JSON report as baseline findings, with gitleaks' two error messages.
+pub fn load_baseline_file(path: str) -> Vec<bleak.Finding> needs { std.sys.Fs } fails { ReportError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail ReportError { msg: "could not open $path" }
+    }
+    // Go strings need not be valid UTF-8; encoding/json replaces ill-formed
+    // bytes in strings with U+FFFD. Lossy conversion preserves every ASCII
+    // structural byte and gives the same result for valid JSON syntax.
+    let text = std.text.from_utf8_lossy(bytes)
+    load_baseline_text(text, path)?
+}
+
+/// Whether `finding` is absent from `baseline`, exactly like gitleaks' `IsNew`.
+pub fn is_new(finding: bleak.Finding, redact: u64, baseline: Vec<bleak.Finding>) -> bool {
+    for b in baseline {
+        if finding.rule_id == b.rule_id &&
+            finding.description == b.description &&
+            finding.start_line == b.start_line &&
+            finding.end_line == b.end_line &&
+            finding.start_column == b.start_column &&
+            finding.end_column == b.end_column &&
+            (redact > 0 || (finding.match_text == b.match_text && finding.secret == b.secret)) &&
+            finding.file == b.file &&
+            finding.commit == b.commit &&
+            finding.author == b.author &&
+            finding.email == b.email &&
+            finding.date == b.date &&
+            finding.message == b.message &&
+            finding.entropy == b.entropy {
+            return false
+        }
+    }
+    true
+}

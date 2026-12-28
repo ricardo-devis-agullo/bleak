@@ -1,0 +1,89 @@
+namespace bleak
+
+/// Turn arbitrary bytes into valid UTF-8 without moving byte offsets: every well-formed
+/// sequence is copied as-is and every ill-formed byte becomes one 0x1A byte.
+pub fn sanitize_utf8(bytes: [u8]) -> str {
+    if std.bytes.is_valid_utf8(bytes) {
+        return std.text.from_utf8_slice(bytes) ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < 0x80 {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let width = utf8_width(c)
+        if width > 0 && i + width <= bytes.len() && valid_tail(bytes, i, width) {
+            out.push_bytes(bytes[i..i + width])
+            i += width
+        } else {
+            out.push_byte(0x1A)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The encoded width of a legal UTF-8 leading byte, or zero for a continuation or bad lead.
+priv fn utf8_width(c: u8) -> u64 {
+    if c >= 0xC2 && c <= 0xDF {
+        2
+    } else if c >= 0xE0 && c <= 0xEF {
+        3
+    } else if c >= 0xF0 && c <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+/// Whether `bytes[at..at + width]` is a complete, non-overlong scalar in range.
+priv fn valid_tail(bytes: [u8], at: u64, width: u64) -> bool {
+    let c0 = bytes[at]
+    let c1 = bytes[at + 1]
+    if c1 < 0x80 || c1 > 0xBF {
+        return false
+    }
+    if c0 == 0xE0 && c1 < 0xA0 {
+        return false
+    }
+    if c0 == 0xED && c1 > 0x9F {
+        return false
+    }
+    if c0 == 0xF0 && c1 < 0x90 {
+        return false
+    }
+    if c0 == 0xF4 && c1 > 0x8F {
+        return false
+    }
+    for j in 2..width {
+        let c = bytes[at + j]
+        if c < 0x80 || c > 0xBF {
+            return false
+        }
+    }
+    true
+}
+
+test "utf8 sanitizer copies valid text exactly" {
+    assert sanitize_utf8("hello é ") == "hello é "
+    assert sanitize_utf8(b"") == ""
+}
+
+test "utf8 sanitizer replaces each ill formed byte one for one" {
+    let input: Vec<u8> = [0x61, 0xFF, 0x62, 0xC3, 0x28, 0xE2, 0x82, 0xF0, 0x90, 0x8D, 0x88]
+    let expected: Vec<u8> = [0x61, 0x1A, 0x62, 0x1A, 0x28, 0x1A, 0x1A, 0xF0, 0x90, 0x8D, 0x88]
+    let got = sanitize_utf8(input)
+    let want = sanitize_utf8(expected)
+    assert got == want
+    assert got.len() == input.len()
+}
+
+test "utf8 sanitizer rejects overlongs surrogates and too large scalars" {
+    assert sanitize_utf8([0xC0, 0xAF]) == "\x1a\x1a"
+    assert sanitize_utf8([0xED, 0xA0, 0x80]) == "\x1a\x1a\x1a"
+    assert sanitize_utf8([0xF4, 0x90, 0x80, 0x80]) == "\x1a\x1a\x1a\x1a"
+}

@@ -1,0 +1,327 @@
+namespace bleak.report
+
+priv const BASELINE_JSON: str = r##"[
+ {
+  "Description": "PyPI upload token",
+  "StartLine": 32,
+  "EndLine": 32,
+  "StartColumn": 21,
+  "EndColumn": 106,
+  "Match": "************************",
+  "Secret": "************************",
+  "File": "detect/detect_test.go",
+  "Commit": "9326f35380636bcbe61e94b0584d1618c4b5c2c2",
+  "Entropy": 1.9606875,
+  "Author": "****",
+  "Email": "****",
+  "Date": "2022-03-07T14:33:06Z",
+  "Message": "Escape - character in regex character groups (#802)\n\n* fix char escape\n\n* add test\n\n* fix verbosity in make test",
+  "Tags": [],
+  "RuleID": "pypi-upload-token",
+  "Fingerprint": "9326f35380636bcbe61e94b0584d1618c4b5c2c2:detect/detect_test.go:pypi-upload-token:32"
+ },
+ {
+  "Description": "PyPI upload token",
+  "StartLine": 33,
+  "EndLine": 33,
+  "StartColumn": 21,
+  "EndColumn": 106,
+  "Match": "************************",
+  "Secret": "************************",
+  "File": "detect/detect_test.go",
+  "Commit": "9326f35380636bcbe61e94b0584d1618c4b5c2c2",
+  "Entropy": 1.9606875,
+  "Author": "****",
+  "Email": "****",
+  "Date": "2022-03-07T14:33:06Z",
+  "Message": "Escape - character in regex character groups (#802)\n\n* fix char escape\n\n* add test\n\n* fix verbosity in make test",
+  "Tags": [],
+  "RuleID": "pypi-upload-token",
+  "Fingerprint": "9326f35380636bcbe61e94b0584d1618c4b5c2c2:detect/detect_test.go:pypi-upload-token:33"
+ }
+]
+"##
+
+priv const BASELINE_CSV: str = r##"RuleID,Commit,File,Secret,Match,StartLine,EndLine,StartColumn,EndColumn,Author,Message,Date,Email,Fingerprint
+1,b,c,f,s,m,s,e,s,e,a,m,f,r,f"##
+
+priv const BASELINE_SARIF: str = r##"{
+ "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+ "version": "2.1.0",
+ "runs": [
+ ]
+}
+"##
+
+priv const RSA_SECRET: str = r##"-----BEGIN RSA PRIVATE KEY-----
+MIICWgIBAAKBgFIckgeuo80H6skLd1FKYfJC75/tnmtDWO4Rf2AFqrYZdu71VKGR
+oGfEVl7AmvxTd9u6tnPtWjAeu9k2VMQcOtXEwgU0A6H09EBcS1EVN/I8pcNw1qjO
+kJ7ZA8AhZk/OpVAK7665CEny7ISRNZnx1nPaHjlb8lebPzlWOvxX9wjbAgMBAAEC
+gYBN6wqv+4s4juC/cwAAxeL4L4iQbL497yS+lSAYEIiUUMnJrEhpIXXjwi5rr73i
+35oHisCEdaF1tFRxpNr/VgKFsM1KqQUZvCVRE9Rokfe23QkQDvcxh9CI/Ah9Eofp
+x/m5DjSsRKrbIpOOAC3J3B/s02HRmxy8tRYnQVqWXzAH8QJBAJdBgXi62KI1eytU
+7l3Q8ymkS1OHzSOGBEYPpZZQ7WRpZlv/06cKfJBT/dGgA4z9i9ySs8cWUoh+FGYX
+lkDB4c0CQQCK+TwfAFvrkSWorZ9Gjb6y2LZQPUufTzJNhzhK5XObCDbwyMXEM/Vs
+ewiyUFljlI/A9PjcrmkgrDLUMD4+og1HAkAs2t01W1uhBvEm0YH6yltCDxnThKM+
+FKEx0bQOVqN/so4LXFt83uw/tNjBkI1dA1e1qr+rm6AQICuWdwo03ApFAkBktes4
+uCTk2GHHFFM5aN0KdHviOBlGULkub9B+jjsx3UkbQxP2dITlYV/TAOFWhcGLXru+
+CPKMR93p4TAqaXtfAkA+ZZDb0mA9rtaetJlSoo6XgwI/+kqltADch9dcyqYBHwjr
+AEkzUKvmCxNAK4GEPA79FZFp30kDx+buysyeX9qY
+-----END RSA PRIVATE KEY-----"##
+
+priv fn baseline_file_error(text: str, path: str) -> str fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("../testdata/baseline")?
+        std.sys.write_text(path, text)?
+        let r = try load_baseline_file(path)
+        match r {
+            .Ok(_) => "",
+            .Err(e) => e.msg,
+        }
+    }
+}
+
+test "baseline loader rejects csv sarif and missing files like gitleaks" {
+    assert baseline_file_error(BASELINE_CSV, "../testdata/baseline/baseline.csv")? == "the format of the file ../testdata/baseline/baseline.csv is not supported"
+    assert baseline_file_error(BASELINE_SARIF, "../testdata/baseline/baseline.sarif")? == "the format of the file ../testdata/baseline/baseline.sarif is not supported"
+    provide { std.sys.MemFs } {
+        let r = try load_baseline_file("../testdata/baseline/notfound.json")
+        match r {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.msg == "could not open ../testdata/baseline/notfound.json",
+        }
+    }
+}
+
+test "baseline loader parses a real gitleaks json report" {
+    let got = load_baseline_text(BASELINE_JSON, "baseline.json")?
+    assert got.len() == 2
+    let f = got[0]
+    assert f.rule_id == "pypi-upload-token"
+    assert f.description == "PyPI upload token"
+    assert f.start_line == 32 && f.end_line == 32
+    assert f.start_column == 21 && f.end_column == 106
+    assert f.match_text == "************************"
+    assert f.secret == "************************"
+    assert f.file == "detect/detect_test.go"
+    assert f.commit == "9326f35380636bcbe61e94b0584d1618c4b5c2c2"
+    assert format_f32_json(f.entropy) == "1.9606875"
+    assert f.author == "****"
+    assert f.email == "****"
+    assert f.date == "2022-03-07T14:33:06Z"
+    assert f.message.contains("Escape - character in regex character groups")
+    assert f.tags.len() == 0
+    assert f.fingerprint == "9326f35380636bcbe61e94b0584d1618c4b5c2c2:detect/detect_test.go:pypi-upload-token:32"
+}
+
+test "baseline loader matches encoding/json null duplicate and case semantics" {
+    let folded = load_baseline_text(r#"[{"ruleid":"x"}]"#, "baseline.json")?
+    assert folded[0].rule_id == "x"
+    let unicode_folded = load_baseline_text("[{\"deſcription\":\"x\"}]", "baseline.json")?
+    assert unicode_folded[0].description == "x"
+
+    let duplicate = load_baseline_text(r#"[{"RuleID":"first","ruleid":"second"}]"#, "baseline.json")?
+    assert duplicate[0].rule_id == "second"
+
+    let null_keeps = load_baseline_text(r#"[{"RuleID":"first","RuleID":null}]"#, "baseline.json")?
+    assert null_keeps[0].rule_id == "first"
+
+    let null_then_value = load_baseline_text(r#"[{"RuleID":null,"RuleID":"second"}]"#, "baseline.json")?
+    assert null_then_value[0].rule_id == "second"
+
+    let tags = load_baseline_text(r#"[{"Tags":[null,"x"]},{"Tags":null}]"#, "baseline.json")?
+    assert tags[0].tags.len() == 2
+    assert tags[0].tags[0] == "" && tags[0].tags[1] == "x"
+    assert tags[1].tags.len() == 0
+
+    let nulls = load_baseline_text(r#"[null]"#, "baseline.json")?
+    assert nulls.len() == 1
+    assert nulls[0].rule_id == ""
+    let root_null = load_baseline_text("null", "baseline.json")?
+    assert root_null.len() == 0
+}
+
+test "baseline files replace invalid utf8 like encoding/json" {
+    provide { std.sys.MemFs } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("[{\"RuleID\":\"a")
+        bytes.push_byte(0xff)
+        bytes.push_str("\"}]")
+        std.sys.Fs.write("baseline.json", std.bytes.Bytes.into_vec(move bytes))?
+        let got = load_baseline_file("baseline.json")?
+        assert got[0].rule_id == "a�"
+    }
+}
+
+test "baseline loader rejects trailing garbage wrong types and float overflow" {
+    for text in [
+        "[] x",
+        r#"[{"Entropy":1e100}]"#,
+        r#"[{"RuleID":1}]"#,
+        "{}",
+        r#"[{"StartLine":1.0}]"#,
+        r#"[{"StartLine":9223372036854775808}]"#,
+    ] {
+        let r = try load_baseline_text(text, "baseline.json")
+        assert r is .Err(_)
+    }
+
+    let unknown = load_baseline_text(r#"[{"Unknown":{"nested":false}}]"#, "baseline.json")?
+    assert unknown.len() == 1
+}
+
+test "is_new matches gitleaks for commits tags and redaction" {
+    let current = bleak.Finding { rule_id: "", commit: "0000", author: "a" }
+    let other_commit = bleak.Finding { rule_id: "", commit: "0002", author: "a" }
+    assert is_new(current, 0, [other_commit])
+
+    let same = bleak.Finding { rule_id: "", commit: "0000", author: "a" }
+    assert !is_new(current, 0, [same])
+
+    let tagged_current = bleak.Finding { rule_id: "", commit: "0000", author: "a", tags: ["a", "b"] }
+    let tagged_baseline = bleak.Finding { rule_id: "", commit: "0000", author: "a", tags: ["a", "c"] }
+    assert !is_new(tagged_current, 0, [tagged_baseline])
+
+    let raw_old = private_key_baseline("e55e00ca1690a6b5b612d28b3d9ada3fd1775ac4", "2025-02-02T17:45:30Z")
+    let redacted_new = redacted_private_key("6d3ba1f7653822c0f8ac9a9af56daaa2cd8bbcad", "2025-03-02T15:10:40Z")
+    assert is_new(redacted_new, 100, [raw_old.clone()])
+
+    let redacted_same = redacted_private_key("e55e00ca1690a6b5b612d28b3d9ada3fd1775ac4", "2025-02-02T17:45:30Z")
+    assert !is_new(redacted_same, 100, [raw_old])
+}
+
+priv fn private_key_baseline(commit: str, date: str) -> bleak.Finding {
+    bleak.Finding {
+        rule_id: "private-key",
+        description: "Identified a Private Key, which may compromise cryptographic security and sensitive data encryption.",
+        start_line: 1,
+        end_line: 15,
+        start_column: 1,
+        end_column: 30,
+        match_text: RSA_SECRET.clone(),
+        secret: RSA_SECRET.clone(),
+        file: "key.txt",
+        commit: commit.clone(),
+        entropy: 5.9834013,
+        author: "James Bond",
+        email: "jbond@gov.co.uk",
+        date: date.clone(),
+        message: "init",
+        fingerprint: "$commit:key.txt:private-key:1",
+    }
+}
+
+priv fn redacted_private_key(commit: str, date: str) -> bleak.Finding {
+    bleak.Finding {
+        rule_id: "private-key",
+        description: "Identified a Private Key, which may compromise cryptographic security and sensitive data encryption.",
+        start_line: 1,
+        end_line: 15,
+        start_column: 1,
+        end_column: 30,
+        match_text: "REDACTED",
+        secret: "REDACTED",
+        file: "key.txt",
+        commit: commit.clone(),
+        entropy: 5.9834013,
+        author: "James Bond",
+        email: "jbond@gov.co.uk",
+        date: date.clone(),
+        message: "init",
+        fingerprint: "$commit:key.txt:private-key:1",
+    }
+}
+
+test "collector suppresses baseline findings and ignores fingerprint differences" {
+    let c = Collector { baseline: [bleak.Finding { rule_id: "", author: "a", commit: "5" }] }
+    c.add(bleak.Finding { rule_id: "", author: "a", commit: "5" })
+    assert c.findings.len() == 0
+
+    let changing = Collector { baseline: [bleak.Finding { rule_id: "", author: "a", commit: "5", fingerprint: "b" }] }
+    changing.add(bleak.Finding { rule_id: "", author: "a", commit: "5", fingerprint: "a" })
+    assert changing.findings.len() == 0
+}
+
+test "collector sets fingerprints and applies global and commit ignores" {
+    let c = Collector {}
+    c.add_gitleaksignore_text("# comment\n\nauth.py:test-rule:1\n0000000000000000:auth.py:test-rule:2\n")
+    let global = bleak.Finding { rule_id: "test-rule", file: "auth.py", start_line: 1 }
+    c.add(global)
+    assert c.findings.len() == 0
+
+    let committed = bleak.Finding { rule_id: "test-rule", file: "auth.py", start_line: 2, commit: "0000000000000000" }
+    c.add(committed)
+    assert c.findings.len() == 0
+
+    let kept = bleak.Finding { rule_id: "test-rule", file: "auth.py", start_line: 3 }
+    c.add(kept)
+    assert c.findings.len() == 1
+    assert c.findings[0].fingerprint == "auth.py:test-rule:3"
+
+    let kept_commit = bleak.Finding { rule_id: "test-rule", file: "auth.py", start_line: 4, commit: "abc" }
+    c.add(kept_commit)
+    assert c.findings.len() == 2
+    assert c.findings[1].fingerprint == "abc:auth.py:test-rule:4"
+}
+
+test "gitleaksignore normalizes only the path part and keeps invalid entries" {
+    let got = parse_gitleaksignore("dir\\auth.py:test-rule:1\nabc:dir\\auth.py:test-rule:2\ntoo:many:colons:in:this:entry\n")
+    assert got.contains("dir/auth.py:test-rule:1")
+    assert got.contains("abc:dir/auth.py:test-rule:2")
+    assert got.contains("too:many:colons:in:this:entry")
+}
+
+test "windowspaths fixture normalizes to three fingerprints" {
+    let got = parse_gitleaksignore("foo\\bar\\gitleaks-false-positive.yaml:aws-access-token:4\nb55d88dc151f7022901cda41a03d43e0e508f2b7:test_data\\test_local_repo_three_leaks.json:aws-access-token:73\nfoo/bar/gitleaks-false-positive.yaml:aws-access-token:5\n# comment\n")
+    assert got.len() == 3
+    assert got.contains("foo/bar/gitleaks-false-positive.yaml:aws-access-token:4")
+    assert got.contains("foo/bar/gitleaks-false-positive.yaml:aws-access-token:5")
+    assert got.contains("b55d88dc151f7022901cda41a03d43e0e508f2b7:test_data/test_local_repo_three_leaks.json:aws-access-token:73")
+}
+
+test "gitleaksignore trims unicode whitespace like strings.TrimSpace" {
+    let got = parse_gitleaksignore("\u{00a0}auth.py:test-rule:1\u{3000}\r\n\u{2028}auth.py:test-rule:2\u{2029}")
+    assert got.len() == 2
+    assert got.contains("auth.py:test-rule:1")
+    assert got.contains("auth.py:test-rule:2")
+}
+
+test "gitleaksignore files replace ill-formed utf8 one byte at a time" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("bad")
+    bytes.push_byte(0xff)
+    bytes.push_str(".py:test-rule:1\n")
+    let text = substitute_invalid_utf8(bytes)?
+    assert text == "bad\u{001a}.py:test-rule:1\n"
+
+    let truncated = std.bytes.Bytes.new()
+    truncated.push_str("a")
+    truncated.push_byte(0xe2)
+    truncated.push_byte(0x82)
+    truncated.push_str("A")
+    truncated.push_byte(0xff)
+    truncated.push_byte(0xff)
+    assert substitute_invalid_utf8(truncated)? == "a\u{001a}\u{001a}A\u{001a}\u{001a}"
+
+    provide { std.sys.MemFs } {
+        let file_bytes = std.bytes.Bytes.new()
+        file_bytes.push_str("bad")
+        file_bytes.push_byte(0xff)
+        file_bytes.push_str(".py:test-rule:1\n")
+        std.sys.Fs.write(".gitleaksignore", std.bytes.Bytes.into_vec(move file_bytes))?
+        let c = Collector {}
+        c.add_gitleaksignore_file(".gitleaksignore")?
+        assert c.ignore.contains("bad\u{001a}.py:test-rule:1")
+    }
+}
+
+test "gitleaksignore stops at bufio.Scanner's token limit" {
+    let too_long = std.text.repeat("a", 65536)
+    let got = parse_gitleaksignore("before.py:test-rule:1\n$too_long\nafter.py:test-rule:2\n")
+    assert got.contains("before.py:test-rule:1")
+    assert !got.contains("after.py:test-rule:2")
+
+    let longest = std.text.repeat("a", 65535)
+    let accepted = parse_gitleaksignore("$longest\nafter.py:test-rule:2\n")
+    assert accepted.contains("after.py:test-rule:2")
+}

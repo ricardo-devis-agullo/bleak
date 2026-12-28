@@ -1,0 +1,101 @@
+namespace bleak.detect
+
+// Ported from upstream/detect/utils_test.go, plus direct coverage of filter() and
+// shannon_entropy() from upstream/detect/utils.go.
+
+priv fn port_link(platform: bleak.Platform, url: str, commit: str, file: str, start_line: i64, end_line: i64) -> str {
+    scm_link(
+        bleak.RemoteInfo { platform, url: url.clone() },
+        bleak.Finding { rule_id: "test", commit: commit.clone(), file: file.clone(), start_line, end_line },
+    )
+}
+
+test "create scm link no platform" {
+    assert port_link(.NoPlatform, "", "", "", 0, 0) == ""
+}
+
+test "create scm link github" {
+    assert port_link(.GitHub, "https://github.com/gitleaks/test", "20553ad96a4a080c94a54d677db97eed8ce2560d", "metrics/% of sales/.env", 25, 25) == "https://github.com/gitleaks/test/blob/20553ad96a4a080c94a54d677db97eed8ce2560d/metrics/%25%20of%20sales/.env#L25"
+    assert port_link(.GitHub, "https://github.com/gitleaks/test", "7bad9f7654cf9701b62400281748c0e8efd97666", "config.json", 235, 238) == "https://github.com/gitleaks/test/blob/7bad9f7654cf9701b62400281748c0e8efd97666/config.json#L235-L238"
+    assert port_link(.GitHub, "https://github.com/gitleaks/test", "1fc8961d172f39ffb671766e472aa76f8d713e87", "docs/guides/ecosystem/discordjs.MD", 34, 34) == "https://github.com/gitleaks/test/blob/1fc8961d172f39ffb671766e472aa76f8d713e87/docs/guides/ecosystem/discordjs.MD?plain=1#L34"
+    assert port_link(.GitHub, "https://github.com/gitleaks/test", "8f56bd2369595bcadbb007e88ba294630fb05c7b", "Cloud/IPYNB/Overlapping Recommendation algorithm _OCuLaR_.ipynb", 293, 293) == "https://github.com/gitleaks/test/blob/8f56bd2369595bcadbb007e88ba294630fb05c7b/Cloud/IPYNB/Overlapping%20Recommendation%20algorithm%20_OCuLaR_.ipynb?plain=1#L293"
+}
+
+test "create scm link gitlab" {
+    assert port_link(.GitLab, "https://gitlab.com/example-org/example-group/gitleaks", "213ffd1c9bfa906eb4c7731771132c58a4ca0139", ".gitlab-ci.yml", 41, 41) == "https://gitlab.com/example-org/example-group/gitleaks/blob/213ffd1c9bfa906eb4c7731771132c58a4ca0139/.gitlab-ci.yml#L41"
+    assert port_link(.GitLab, "https://gitlab.com/example-org/example-group/gitleaks", "63410f74e23a4e51e1f60b9feb073b5d325af878", ".vscode/launchSettings.json", 6, 8) == "https://gitlab.com/example-org/example-group/gitleaks/blob/63410f74e23a4e51e1f60b9feb073b5d325af878/.vscode/launchSettings.json#L6-8"
+}
+
+test "create scm link azure devops" {
+    assert port_link(.AzureDevOps, "https://dev.azure.com/exampleorganisation/exampleproject/_git/exampleRepository", "20553ad96a4a080c94a54d677db97eed8ce2560d", "examplefile.json", 25, 25) == "https://dev.azure.com/exampleorganisation/exampleproject/_git/exampleRepository/commit/20553ad96a4a080c94a54d677db97eed8ce2560d?path=/examplefile.json&line=25&lineStartColumn=1&lineEndColumn=10000000&type=2&lineStyle=plain&_a=files"
+    assert port_link(.AzureDevOps, "https://dev.azure.com/exampleorganisation/exampleproject/_git/exampleRepository", "20553ad96a4a080c94a54d677db97eed8ce2560d", "examplefile.json", 25, 30) == "https://dev.azure.com/exampleorganisation/exampleproject/_git/exampleRepository/commit/20553ad96a4a080c94a54d677db97eed8ce2560d?path=/examplefile.json&line=25&lineEnd=30&lineStartColumn=1&lineEndColumn=10000000&type=2&lineStyle=plain&_a=files"
+}
+
+test "create scm link gitea" {
+    assert port_link(.Gitea, "https://gitea.com/exampleorganisation/exampleproject", "20553ad96a4a080c94a54d677db97eed8ce2560d", "examplefile.json", 25, 25) == "https://gitea.com/exampleorganisation/exampleproject/src/commit/20553ad96a4a080c94a54d677db97eed8ce2560d/examplefile.json#L25"
+    assert port_link(.Gitea, "https://gitea.com/exampleorganisation/exampleproject", "20553ad96a4a080c94a54d677db97eed8ce2560d", "examplefile.json", 25, 30) == "https://gitea.com/exampleorganisation/exampleproject/src/commit/20553ad96a4a080c94a54d677db97eed8ce2560d/examplefile.json#L25-L30"
+    assert port_link(.Gitea, "https://gitea.com/exampleorganisation/exampleproject", "20553ad96a4a080c94a54d677db97eed8ce2560d", "Readme.md", 34, 34) == "https://gitea.com/exampleorganisation/exampleproject/src/commit/20553ad96a4a080c94a54d677db97eed8ce2560d/Readme.md?display=source#L34"
+}
+
+test "create scm link bitbucket" {
+    assert port_link(.Bitbucket, "https://bitbucket.org/exampleorganisation/exampleproject", "20553ad96a4a080c94a54d677db97eed8ce2560d", "examplefile.json", 25, 25) == "https://bitbucket.org/exampleorganisation/exampleproject/src/20553ad96a4a080c94a54d677db97eed8ce2560d/examplefile.json#lines-25"
+    assert port_link(.Bitbucket, "https://bitbucket.org/exampleorganisation/exampleproject", "20553ad96a4a080c94a54d677db97eed8ce2560d", "examplefile.json", 25, 30) == "https://bitbucket.org/exampleorganisation/exampleproject/src/20553ad96a4a080c94a54d677db97eed8ce2560d/examplefile.json#lines-25:30"
+}
+
+priv fn filter_finding(rule_id: str, secret: str, start_line: i64) -> bleak.Finding {
+    bleak.Finding {
+        rule_id: rule_id.clone(),
+        secret: secret.clone(),
+        match_text: secret.clone(),
+        line: secret.clone(),
+        start_line,
+        end_line: start_line,
+    }
+}
+
+test "filter drops a generic finding covered by a specific rule" {
+    let findings: Vec<bleak.Finding> = []
+    findings.push(filter_finding("generic-api-key", "abc", 3))
+    findings.push(filter_finding("specific-rule", "xxabcyy", 3))
+    let got = filter(move findings, 0)
+    assert got.len() == 1
+    assert got[0].rule_id == "specific-rule"
+}
+
+test "filter keeps generic findings without a containing specific secret" {
+    let findings: Vec<bleak.Finding> = []
+    findings.push(filter_finding("generic-api-key", "abc", 3))
+    findings.push(filter_finding("specific-rule", "other", 3))
+    let got = filter(move findings, 0)
+    assert got.len() == 2
+}
+
+test "filter does not collapse exact duplicates" {
+    // upstream's comment says dedupe, but the implementation only suppresses covered generic findings.
+    let findings: Vec<bleak.Finding> = []
+    findings.push(filter_finding("specific-rule", "abc", 3))
+    findings.push(filter_finding("specific-rule", "abc", 3))
+    let got = filter(move findings, 0)
+    assert got.len() == 2
+}
+
+test "filter redacts surviving findings" {
+    let findings: Vec<bleak.Finding> = []
+    findings.push(filter_finding("specific-rule", "abcdefghij", 3))
+    let got = filter(move findings, 100)
+    assert got.len() == 1
+    assert got[0].secret == "REDACTED"
+    assert got[0].match_text == "REDACTED"
+}
+
+test "shannon entropy matches gitleaks values" {
+    assert shannon_entropy("") == 0.0
+    assert shannon_entropy("aaaa") == 0.0
+    let ab = shannon_entropy("ab")
+    assert ab > 0.999 && ab < 1.001
+    let sidekiq = shannon_entropy("cafebabe:deadbeef")
+    assert sidekiq > 2.6097 && sidekiq < 2.6100
+    // gitleaks counts Unicode scalars but still divides by the byte length.
+    let unicode = shannon_entropy("é")
+    assert unicode > 0.499 && unicode < 0.501
+}

@@ -1,0 +1,270 @@
+namespace bleak.sources
+
+priv fn bytes_with_repeated(byte: u8, count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        out.push_byte(byte)
+    }
+    out
+}
+
+test "file fragments split at a blank line just after 100KB" {
+    let data = bytes_with_repeated('a', DEFAULT_BUFFER_SIZE)
+    data.push_byte('\n')
+    data.push_byte('\n')
+    data.push_str("tail")
+    let got = fragments_from_bytes(data, "dir/file.txt", "")
+    assert got.len() == 2
+    assert got[0].raw.len() == DEFAULT_BUFFER_SIZE + 2
+    assert got[0].start_line == 1
+    assert got[1].raw == "tail"
+    assert got[1].start_line == 3
+    assert got[0].file_path == "dir/file.txt"
+}
+
+test "file fragments stop extending after the 25KB peek budget" {
+    let data = bytes_with_repeated('a', DEFAULT_BUFFER_SIZE + MAX_PEEK_SIZE + 10)
+    let got = fragments_from_bytes(data, "big.txt", "")
+    assert got.len() == 2
+    assert got[0].raw.len() == DEFAULT_BUFFER_SIZE + MAX_PEEK_SIZE
+    assert got[1].raw.len() == 10
+    assert got[0].start_line == 1
+    assert got[1].start_line == 1
+}
+
+test "file fragments skip application binary files on the first chunk" {
+    assert fragments_from_bytes(b"MZnot really text", "program.exe", "").len() == 0
+    assert fragments_from_bytes(b"PK\x03\x04zip", "z.zip", "").len() == 0
+    assert fragments_from_bytes("plain text", "a.txt", "").len() == 1
+}
+
+test "file fragments replace malformed utf8 without moving byte offsets" {
+    let input: Vec<u8> = [0x61, 0xFF, 0x62, 0x0A]
+    let got = fragments_from_bytes(input, "bad.txt", "")
+    assert got.len() == 1
+    assert got[0].raw.len() == input.len()
+    assert got[0].raw == "a\x1ab\n"
+}
+
+priv fn empty_config() -> bleak.config.Config needs { std.sys.Fs } fails { bleak.config.ConfigError } {
+    bleak.config.load_text("", "")?
+}
+
+priv fn allowlist_config() -> bleak.config.Config needs { std.sys.Fs } fails { bleak.config.ConfigError } {
+    bleak.config.load_text(r#"
+[[allowlists]]
+paths = ['''allowed\.txt''']
+"#, "")?
+}
+
+test "walker reports root-prefixed files like gitleaks and skips empty large and allowlisted paths" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-walk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.write_text(std.path.join(root, "main.go"), "package main\n")?
+        std.sys.write_text(std.path.join(root, "empty"), "")?
+        std.sys.write_text(std.path.join(root, "big"), "1234567890123456789012345")?
+        std.sys.write_text(std.path.join(root, "allowed.txt"), "x")?
+        std.sys.write_text(std.path.join(root, "sub/api.go"), "package api\n")?
+        let cfg = allowlist_config()?
+        let got = walk(root, cfg, WalkOptions { max_file_size: 20 })
+        let paths: Vec<str> = []
+        for target in got {
+            paths.push(target.path.clone())
+        }
+        assert paths.len() == 2
+        assert paths.contains(std.path.join(root, "main.go"))
+        assert paths.contains(std.path.join(root, "sub/api.go"))
+        assert !paths.contains(root)
+        assert !paths.contains(std.path.join(root, "empty"))
+        assert !paths.contains(std.path.join(root, "big"))
+        assert !paths.contains(std.path.join(root, "allowed.txt"))
+    }
+}
+
+test "walker covers the nogit fixture shape" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-nogit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.write_text(std.path.join(root, ".env.prod"), "x")?
+        std.sys.write_text(std.path.join(root, ".gitleaksignore"), "")?
+        std.sys.write_text(std.path.join(root, "api.go"), "package api\n")?
+        std.sys.write_text(std.path.join(root, "main.go"), "package main\n")?
+        let got = walk(root, empty_config()?, WalkOptions {})
+        let paths: Vec<str> = []
+        for target in got {
+            paths.push(target.path.clone())
+        }
+        assert paths.len() == 3
+        assert paths.contains(std.path.join(root, ".env.prod"))
+        assert paths.contains(std.path.join(root, "api.go"))
+        assert paths.contains(std.path.join(root, "main.go"))
+        assert !paths.contains(std.path.join(root, ".gitleaksignore"))
+    }
+}
+
+test "walker skips symlinks unless following them and then uses the resolved target" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-links")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "source_file"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "file_symlink"))?
+        std.sys.write_text(std.path.join(root, "source_file/id_ed25519"), "secret\n")?
+        std.sys.Fs.symlink("../source_file/id_ed25519", std.path.join(root, "file_symlink/symlinked_id_ed25519"))?
+        let scan_root = std.path.join(root, "file_symlink")
+        let cfg = empty_config()?
+        assert walk(scan_root, cfg, WalkOptions {}).len() == 0
+        let got = walk(scan_root, cfg, WalkOptions { follow_symlinks: true })
+        assert got.len() == 1
+        let real = std.sys.Fs.resolve(std.path.join(root, "source_file/id_ed25519"))?
+        assert got[0].path == real
+        assert got[0].symlink == std.path.join(root, "file_symlink/symlinked_id_ed25519")
+    }
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        out.push(digits[(b >> 4) % 16..(b >> 4) % 16 + 1])
+        out.push(digits[b % 16..b % 16 + 1])
+    }
+    out
+}
+
+priv fn repeated_str(byte: u8, count: u64) -> str {
+    let ch: [u8] = [byte]
+    let s = std.text.from_utf8_slice(ch) ?? "?"
+    let out = ""
+    for _ in 0..count {
+        out.push(s)
+    }
+    out
+}
+
+/// Expected output of the real gitleaks 8.30.1 `sources.Files.Fragments` run over this
+/// exact fixture tree, generated with a Go harness using the upstream module directly.
+priv fn gitleaks_fixture_expected() -> str {
+    let out = ""
+    out.push("frag file=crlf.txt start=1 len=125000 first=6c696e6520636f6e74656e7420686572 last=6e6520636f6e74656e7420686572650d\n")
+    out.push("frag file=crlf.txt start=6579 len=8000 first=0a6c696e6520636f6e74656e74206865 last=6520636f6e74656e7420686572650d0a\n")
+    out.push("frag file=exact.txt start=1 len=100000 first=78787878787878787878787878787878 last=78787878787878787878787878780a0a\n")
+    out.push("frag file=exact.txt start=4 len=27 first=616674657220626f756e646172790a73 last=6172790a7365636f6e64206c696e650a\n")
+    out.push("frag file=invalid.bin start=1 len=27 first=1a1a2062696e617279697368201a1a20 last=68201a1a20746578740a6d6f72651a0a\n")
+    out.push("frag file=large.txt start=1 len=105002 first=61616161616161616161616161616161 last=62626262626262626262626262620a0a\n")
+    out.push("frag file=large.txt start=4 len=2006 first=63636363636363636363636363636363 last=636363636363636363630a0a7461696c\n")
+    out.push("frag file=small.txt start=1 len=21 first=68656c6c6f20776f726c640a6c696e65 last=20776f726c640a6c696e652074776f0a\n")
+    out.push("frag file=subdir/nested.txt start=1 len=15 first=6e65737465640a636f6e74656e740a last=6e65737465640a636f6e74656e740a\n")
+    out[0..out.len() - 1].clone()
+}
+
+test "fragments match real gitleaks output for the same tree" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-diff")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "subdir"))?
+        std.sys.write_text(std.path.join(root, "small.txt"), "hello world\nline two\n")?
+        std.sys.write_text(std.path.join(root, "empty.txt"), "")?
+        // first 100k chunk ends mid-line: scan forward through the b run to the blank line
+        let large = repeated_str('a', 99_999)
+        large.push("\n")
+        large.push(repeated_str('b', 5_000))
+        large.push("\n\n")
+        large.push(repeated_str('c', 2_000))
+        large.push("\n\ntail")
+        std.sys.write_text(std.path.join(root, "large.txt"), large)?
+        // chunk ends exactly at the 100k boundary on a blank line
+        let exact = repeated_str('x', 49_999)
+        exact.push("\n")
+        exact.push(repeated_str('x', 49_998))
+        exact.push("\n\nafter boundary\nsecond line\n")
+        std.sys.write_text(std.path.join(root, "exact.txt"), exact)?
+        // no blank line anywhere: the peek budget is exhausted mid-line
+        let crlf = ""
+        for _ in 0..7_000 {
+            crlf.push("line content here\r\n")
+        }
+        std.sys.write_text(std.path.join(root, "crlf.txt"), crlf)?
+        let invalid: Vec<u8> = [0xFF, 0xFE, 0x20, 0x62, 0x69, 0x6E, 0x61, 0x72, 0x79, 0x69, 0x73, 0x68, 0x20, 0x80, 0x80, 0x20, 0x74, 0x65, 0x78, 0x74, 0x0A, 0x6D, 0x6F, 0x72, 0x65, 0xFF, 0x0A]
+        std.sys.Fs.write(std.path.join(root, "invalid.bin"), invalid)?
+        let exe: Vec<u8> = [0x4D, 0x5A]
+        for _ in 0..200 {
+            exe.push(0x00)
+        }
+        let payload_bytes: [u8] = "payload"
+        for b in payload_bytes {
+            exe.push(b)
+        }
+        std.sys.Fs.write(std.path.join(root, "prog.exe"), exe)?
+        std.sys.write_text(std.path.join(root, "subdir/nested.txt"), "nested\ncontent\n")?
+        std.sys.write_text(std.path.join(root, "subdir/empty2.txt"), "")?
+
+        let targets = walk(root, empty_config()?, WalkOptions {})
+        let lines: Vec<str> = []
+        let prefix = "$root/"
+        for target in targets {
+            assert target.path.starts_with(prefix)
+            let rel = target.path[prefix.len()..]
+            for frag in read_fragments(target, FileOptions {}) {
+                let raw: [u8] = frag.raw
+                let first_end = std.num.min(16, raw.len())
+                let last_start: u64 = if raw.len() > 16 { raw.len() - 16 } else { 0 }
+                lines.push("frag file=$rel start=${frag.start_line} len=${raw.len()} first=${hex_encode(raw[0..first_end])} last=${hex_encode(raw[last_start..])}")
+            }
+        }
+        lines.sort_by { a, b => a.cmp(b) }
+        let got = ""
+        for line in lines {
+            got.push(line)
+            got.push("\n")
+        }
+        if got.len() > 0 {
+            got = got[0..got.len() - 1].clone()
+        }
+        assert got == gitleaks_fixture_expected()
+    }
+}
+
+priv fn chmod(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "walker treats a file root as one target like filepath.WalkDir" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-fileroot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.write_text(std.path.join(root, "one.txt"), "contents\n")?
+        let file_root = std.path.join(root, "one.txt")
+        let got = walk(file_root, empty_config()?, WalkOptions {})
+        assert got.len() == 1
+        assert got[0].path == file_root
+    }
+}
+
+test "walker skips permission denied directories with a warning" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleak-denied")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "locked"))?
+        std.sys.write_text(std.path.join(root, "locked/secret.txt"), "x")?
+        std.sys.write_text(std.path.join(root, "open.txt"), "y")?
+        let locked = std.path.join(root, "locked")
+        chmod(locked, "000")?
+        defer chmod(locked, "755") ?? ()
+        let report = walk_report(root, empty_config()?, WalkOptions {})
+        assert report.targets.len() == 1
+        assert report.targets[0].path == std.path.join(root, "open.txt")
+        assert report.warnings.len() == 1
+        assert report.warnings[0].contains("permission denied")
+    }
+}

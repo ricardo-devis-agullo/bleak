@@ -1,0 +1,84 @@
+namespace bleak.config
+
+// Ported from upstream/config/allowlist_test.go. Benchmarks are not tests of behaviour and are
+// not ported.
+
+priv fn regex_allowlist(patterns: Vec<str>) -> Allowlist fails { ConfigError } {
+    Allowlist { regexes: patterns.clone(), regex_matchers: compile_any(Precompiled.defaults(), patterns)? }
+}
+
+priv fn path_allowlist(patterns: Vec<str>) -> Allowlist fails { ConfigError } {
+    Allowlist { paths: patterns.clone(), path_matchers: compile_any(Precompiled.defaults(), patterns)? }
+}
+
+test "commit allowed" {
+    let a = Allowlist {}
+    a.commits.insert(ascii_lower("commitA"))
+    assert a.commit_allowed("commitA")
+    assert !a.commit_allowed("commitB")
+    assert !a.commit_allowed("")
+}
+
+test "commit allowed is case insensitive after validation" {
+    let a = Allowlist {}
+    a.commits.insert(ascii_lower("commitB"))
+    assert !a.commit_allowed("commitA")
+    assert a.commit_allowed("COMMITB")
+}
+
+test "regex allowed" {
+    let a = regex_allowlist(["matchthis"])?
+    assert a.regex_allowed("a secret: matchthis, done")
+    assert !a.regex_allowed("a secret")
+    assert !a.regex_allowed("")
+}
+
+test "path allowed" {
+    let a = path_allowlist(["path"])?
+    assert a.path_allowed("a path")
+    assert !a.path_allowed("a ???")
+    assert !a.path_allowed("")
+}
+
+test "validate rejects empty conditions" {
+    provide { std.sys.MemFs } {
+        let r = try load_text(r#"
+[[rules]]
+id = "example"
+regex = '''example\d+'''
+[[rules.allowlists]]
+"#, "")
+        assert r is .Err(_)
+        if r is .Err(e) {
+            assert e.msg == "example: [[rules.allowlists]] must contain at least one check for: commits, paths, regexes, or stopwords"
+        }
+    }
+}
+
+test "validate deduplicates and lowercases commits and stopwords" {
+    provide { std.sys.MemFs } {
+        let c = load_text(r#"
+[[rules]]
+id = "example"
+regex = '''example\d+'''
+[[rules.allowlists]]
+commits = ["commitA", "commitB", "commitA"]
+stopwords = ["stopwordA", "stopwordB", "stopwordA"]
+"#, "")?
+        let a = c.rules[0].allowlists[0]
+        assert a.commits.len() == 2
+        assert a.commits.contains("commita")
+        assert a.commits.contains("commitb")
+        assert a.stopwords.len() == 2
+        assert a.stopwords[0] == "stopworda"
+        assert a.stopwords[1] == "stopwordb"
+    }
+}
+
+test "stopword matching is case insensitive and substring based" {
+    let a = Allowlist { stopwords: ["stopworda"] }
+    assert a.stopword_in("xxSTOPWORDAyy") is .Some(_)
+    assert a.stopword_in("nothing") is .None
+    assert a.stopword_in("") is .None
+}
+

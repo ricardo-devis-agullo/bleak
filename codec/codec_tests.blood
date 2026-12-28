@@ -1,0 +1,119 @@
+namespace bleak.codec
+
+priv fn full_decode(mut decoder: Decoder, chunk: str) -> str {
+    let data = chunk.clone()
+    let segments: Vec<EncodedSegment> = []
+    loop {
+        let (next, next_segments) = decoder.decode(data, segments)
+        if next_segments.len() == 0 {
+            return next
+        }
+        data = next
+        segments = next_segments
+    }
+}
+
+priv fn decode_cases() -> Vec<(str, str)> {
+    [
+        ("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=", "longer-encoded-secret-test"),
+        ("token: bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=", "token: longer-encoded-secret-test"),
+        ("", ""),
+        ("some-encoded-secret=dGVzdC1zZWNyZXQtdmFsdWU=", "some-encoded-secret=test-secret-value"),
+        ("some-encoded-secret=\"bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=\"", "some-encoded-secret=\"longer-encoded-secret-test\""),
+        (
+            "Many substrings in this slack message could be base64 decoded\n\t\t\t\tbut only dGhpcyBlbmNhcHN1bGF0ZWQgc2VjcmV0 should be decoded.",
+            "Many substrings in this slack message could be base64 decoded\n\t\t\t\tbut only this encapsulated secret should be decoded.",
+        ),
+        ("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q", "longer-encoded-secret-test"),
+        ("token: bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q", "token: longer-encoded-secret-test"),
+        ("some-encoded-secret=dGVzdC1zZWNyZXQtdmFsdWU=", "some-encoded-secret=test-secret-value"),
+        ("some-encoded-secret=\"bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q\"", "some-encoded-secret=\"longer-encoded-secret-test\""),
+        ("Z2l0bGVha3M-PmZpbmRzLXNlY3JldHM", "gitleaks>>finds-secrets"),
+        ("YjY0dXJsc2FmZS10ZXN0LXNlY3JldC11bmRlcnNjb3Jlcz8_", "b64urlsafe-test-secret-underscores??"),
+        ("a3d3fa7c2bb99e469ba55e5834ce79ee4853a8a3", "a3d3fa7c2bb99e469ba55e5834ce79ee4853a8a3"),
+        ("secret%3D%22q%24%21%40%23%24%25%5E%26%2A%28%20asdf%22", "secret=\"q$!@#$%^&*( asdf\""),
+        ("secret=\"466973684D617048756E6B79212121363334\"", "secret=\"FishMapHunky!!!634\""),
+        ("secret=U+0061 U+0062 U+0063 U+0064 U+0065 U+0066", "secret=abcdef"),
+        (r#"secret=\\u0068\\u0065\\u006c\\u006c\\u006f\\u0020\\u0077\\u006f\\u0072\\u006c\\u0064\\u0020\\u0064\\u0075\\u0064\\u0065"#, "secret=hello world dude"),
+        (r#"secret=\u0068\u0065\u006c\u006c\u006f\u0020\u0077\u006f\u0072\u006c\u0064 6C6F76656C792070656F706C65206F66206561727468"#, "secret=hello world lovely people of earth"),
+    ]
+}
+
+test "decoder fully decodes gitleaks' decoder cases" {
+    let decoder = Decoder.new()
+    for c in decode_cases() {
+        assert full_decode(mut decoder, c.0) == c.1
+    }
+}
+
+test "decoder recursively decodes percent-escaped decoder cases" {
+    let decoder = Decoder.new()
+    for c in decode_cases() {
+        assert full_decode(mut decoder, path_escape(c.0)) == c.1
+    }
+}
+
+test "decoder recursively decodes hex-encoded decoder cases" {
+    let decoder = Decoder.new()
+    for c in decode_cases() {
+        assert full_decode(mut decoder, hex_encode(c.0)) == c.1
+    }
+}
+
+test "utf8 substitution preserves byte length one for one" {
+    let a = utf8_substitute([65u8, 255u8, 66u8])
+    let ab: [u8] = a
+    assert ab == [65u8, 26u8, 66u8]
+    let overlong = utf8_substitute([192u8, 175u8])
+    let ob: [u8] = overlong
+    assert ob == [26u8, 26u8]
+    let valid = utf8_substitute([195u8, 169u8])
+    let vb: [u8] = valid
+    assert vb == [195u8, 169u8]
+}
+
+priv fn path_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            out.push(slice_text(s, i, i + 1))
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, c.to_u64(), 2)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn hex_encode(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    for c in b {
+        std.text.push_hex_u64(mut out, c.to_u64(), 2)
+    }
+    out
+}
+
+test "hand-written encoding scanner agrees with gitleaks' regex" {
+    let samples: Vec<str> = [
+        "plain text with no encodings at all",
+        "token=YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo= and more",
+        "hex 6465636F6465642D7365637265742D76616C756576484558 then base64ish6465636F6465642D7365637265742D76616C7565zz",
+        "secret=decoded-%73%65%63%72%65%74-valuev2 x%41 y\nnext%2 %4ZZ %20line",
+        "U+0041 U+0042\tU+0043 tail U+0044",
+        "ends with U+0045",
+        "esc \\u0041\\u0042 and \\\\u0043\\U0044 x \\\\uZZZZ",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa==== bbbbbbbbbbbbbbb",
+        "0123456789abcdef0123456789ABCDEF01gh-/+_+and_more_chars",
+        "%41%42%43%44%45%46%47%48%49%4A%4B%4C%4D%4E%4F%50%51%52",
+        "mix%41U+0041 \\u0041 deadbeefdeadbeefdeadbeefdeadbeef0",
+    ]
+    for t in samples {
+        assert scanned_encoding_spans(t) == regex_encoding_spans(t)
+    }
+}

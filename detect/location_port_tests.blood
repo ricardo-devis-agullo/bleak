@@ -1,0 +1,24 @@
+namespace bleak.detect
+
+// Ported from upstream/detect/location_test.go. upstream passes synthetic newline pairs;
+// bleak stores only pair[0], the newline byte index.
+
+test "get location first synthetic line" {
+    let loc = location([0, 40, 56], "", 35, 38)
+    assert loc.start_line == 1
+    assert loc.start_column == 36
+    assert loc.end_line == 1
+    assert loc.end_column == 38
+    assert loc.start_line_index == 0
+    assert loc.end_line_index == 40
+}
+
+test "get location second synthetic line" {
+    let loc = location([0, 40, 56], "", 40, 44)
+    assert loc.start_line == 2
+    assert loc.start_column == 1
+    assert loc.end_line == 2
+    assert loc.end_column == 4
+    assert loc.start_line_index == 40
+    assert loc.end_line_index == 56
+}

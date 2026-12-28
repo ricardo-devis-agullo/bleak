@@ -1,0 +1,50 @@
+namespace bleak.config
+
+test "default config loads every upstream rule" {
+    let c = load_default() catch { e => { dbg(e.msg.clone()); fail e } }
+    assert c.rules.len() == 222
+    assert c.allowlists.len() == 1
+    assert c.rule_index("aws-access-token").is_some()
+    assert c.keywords().len() == 244
+}
+
+test "keywords are lowercased and paths joined" {
+    provide { std.sys.MemFs } {
+        let c = load_text(
+            r#"
+[[rules]]
+id = "test"
+regex = '''AKIA[A-Z0-9]{16}'''
+keywords = ["AKIA"]
+secretGroup = 0
+[[rules.allowlists]]
+condition = "AND"
+paths = ['''a\.txt''', '''b\.txt''']
+stopwords = ["Foo", "foo"]
+"#,
+            "",
+        )?
+        let r = c.rules[0]
+        assert r.keywords[0] == "akia"
+        assert r.allowlists[0].condition == .And
+        assert r.allowlists[0].stopwords.len() == 1
+        assert r.allowlists[0].path_allowed("dir/b.txt")
+        assert !r.allowlists[0].path_allowed("dir/c.txt")
+    }
+}
+
+priv fn load_error(text: str) -> str {
+    provide { std.sys.MemFs } {
+        let r = try load_text(text, "")
+        match r {
+            .Ok(_) => "",
+            .Err(e) => e.msg,
+        }
+    }
+}
+
+test "empty allowlists and bad secret groups are refused" {
+    assert load_error("[[rules]]\nid = \"x\"\nregex = 'a'\n[[rules.allowlists]]\ndescription = \"d\"\n").contains("must contain at least one check")
+    assert load_error("[[rules]]\nid = \"x\"\nregex = '(a)'\nsecretGroup = 2\n") == "x: invalid regex secret group 2, max regex secret group 1"
+    assert load_error("[[rules]]\nid = \"x\"\n") == "x: both |regex| and |path| are empty, this rule will have no effect"
+}

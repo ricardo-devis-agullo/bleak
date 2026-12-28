@@ -1,0 +1,969 @@
+namespace bleak.codec
+
+priv const PERCENT_KIND: u64 = 1
+priv const UNICODE_KIND: u64 = 2
+priv const HEX_KIND: u64 = 4
+priv const BASE64_KIND: u64 = 8
+
+priv const ENCODINGS_PATTERN: str = r#"(%[0-9A-Fa-f]{2}(?:.*%[0-9A-Fa-f]{2})?)|((?:(?:U\+[a-fA-F0-9]{4}(?:[\t\n\x0c\r ]|$))+|(?i)(?:\\{1,2}u[a-fA-F0-9]{4})+))|([0-9A-Fa-f]{32,})|([\w\/+-]{16,}={0,2})"#
+priv const UNICODE_CODEPOINT_PATTERN: str = r#"U\+([a-fA-F0-9]{4}).?"#
+priv const UNICODE_MULTI_CODEPOINT_PATTERN: str = r#"(?:U\+[a-fA-F0-9]{4}(?:[\t\n\x0c\r ]|$))+"#
+priv const UNICODE_ESCAPE_PATTERN: str = r#"(?i)\\{1,2}u([a-fA-F0-9]{4})"#
+priv const UNICODE_MULTI_ESCAPE_PATTERN: str = r#"(?i)(?:\\{1,2}u[a-fA-F0-9]{4})+"#
+
+@derive(Copy)
+priv struct StartEnd {
+    priv start: i64 = 0
+    priv end: i64 = 0
+}
+
+priv fn se_add(a: StartEnd, b: StartEnd) -> StartEnd {
+    StartEnd { start: a.start + b.start, end: a.end + b.end }
+}
+
+priv fn se_sub(a: StartEnd, b: StartEnd) -> StartEnd {
+    StartEnd { start: a.start - b.start, end: a.end - b.end }
+}
+
+priv fn se_overlaps(a: StartEnd, b: StartEnd) -> bool {
+    b.start <= a.end && b.end >= a.start
+}
+
+priv fn se_contains(a: StartEnd, b: StartEnd) -> bool {
+    a.start <= b.start && b.end <= a.end
+}
+
+priv fn se_merge(a: StartEnd, b: StartEnd) -> StartEnd {
+    StartEnd { start: std.num.min(a.start, b.start), end: std.num.max(a.end, b.end) }
+}
+
+priv fn se_overflow(a: StartEnd, b: StartEnd) -> StartEnd {
+    se_sub(se_merge(a, b), a)
+}
+
+/// A span of text that was decoded, and where it came from.
+pub struct EncodedSegment {
+    priv predecessors: Vec<EncodedSegment> = []
+    priv original: StartEnd = StartEnd {}
+    priv encoded: StartEnd = StartEnd {}
+    priv decoded: StartEnd = StartEnd {}
+    priv decoded_value: str = ""
+    priv encodings: u64 = 0
+    pub depth: u64 = 1
+}
+
+priv struct UnicodePatterns {
+    priv codepoint: Option<regex.Matcher> = .None
+    priv multi_codepoint: Option<regex.Matcher> = .None
+    priv escape: Option<regex.Matcher> = .None
+    priv multi_escape: Option<regex.Matcher> = .None
+}
+
+/// Finds and decodes encoded segments, caching decoded values.
+pub struct Decoder {
+    priv cache: Map<str, str> = Map.new()
+    /// Compiled on the first Unicode segment: most text never needs them.
+    priv unicode: Option<UnicodePatterns> = .None
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+priv fn unicode_patterns() -> UnicodePatterns {
+    UnicodePatterns {
+        codepoint: compile_pattern(UNICODE_CODEPOINT_PATTERN),
+        multi_codepoint: compile_pattern(UNICODE_MULTI_CODEPOINT_PATTERN),
+        escape: compile_pattern(UNICODE_ESCAPE_PATTERN),
+        multi_escape: compile_pattern(UNICODE_MULTI_ESCAPE_PATTERN),
+    }
+}
+
+priv fn compile_pattern(pattern: str) -> Option<regex.Matcher> {
+    let tables = regex.ascii()
+    let first = try regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions {})
+    if first is .Ok(m) {
+        return .Some(m)
+    }
+    let second = try regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions { budget: .Runtime })
+    match second {
+        .Ok(m) => .Some(m),
+        .Err(_) => .None,
+    }
+}
+
+/// Replace each encoded segment of `data` by its decoded value. Returns the new text and the
+/// segments that were decoded (empty when nothing was).
+pub fn Decoder.decode(mut d: Decoder, data: str, predecessors: Vec<EncodedSegment>) -> (str, Vec<EncodedSegment>) {
+    let segments = d.find_encoded_segments(data, predecessors)
+    if segments.len() == 0 {
+        return (data.clone(), segments)
+    }
+    let out = ""
+    let encoded_start: u64 = 0
+    for s in segments {
+        out.push(slice_text(data, encoded_start, nonnegative(s.encoded.start)))
+        out.push(s.decoded_value)
+        encoded_start = nonnegative(s.encoded.end)
+    }
+    out.push(slice_text(data, encoded_start, data.len()))
+    (out, segments)
+}
+
+priv fn nonnegative(x: i64) -> u64 {
+    if x <= 0 { 0 } else { x.to_u64() }
+}
+
+priv fn Decoder.find_encoded_segments(mut d: Decoder, data: str, predecessors: Vec<EncodedSegment>) -> Vec<EncodedSegment> {
+    if data.len() == 0 {
+        return []
+    }
+    let encoding_matches = scan_encodings(data)
+    let segments: Vec<EncodedSegment> = []
+    let decoded_shift: i64 = 0
+    for m in encoding_matches {
+        let encoded_start = nonnegative(m.span.start)
+        let encoded_end = nonnegative(m.span.end)
+        let encoded_value = slice_text(data, encoded_start, encoded_end)
+        let decoded_value = if d.cache.lookup(encoded_value) is .Some(cached) {
+            cached
+        } else {
+            if m.kind == UNICODE_KIND && d.unicode.is_none() {
+                d.unicode = .Some(unicode_patterns())
+            }
+            let patterns = d.unicode ?? UnicodePatterns {}
+            let decoded = utf8_substitute(decode_kind(patterns, m.kind, encoded_value))
+            d.cache.insert(encoded_value.clone(), decoded.clone())
+            decoded
+        }
+        if decoded_value.len() == 0 {
+            continue
+        }
+        let encoded_span = m.span
+        let decoded_span = StartEnd {
+            start: m.span.start + decoded_shift,
+            end: m.span.start + decoded_shift + decoded_value.len().to_i64(),
+        }
+        decoded_shift += decoded_value.len().to_i64() - encoded_value.len().to_i64()
+        let depth = if predecessors.len() == 0 { 1 } else { predecessors[0].depth + 1 }
+        let encodings = m.kind
+        for p in predecessors {
+            if se_overlaps(encoded_span, p.decoded) {
+                encodings |= p.encodings
+            }
+        }
+        segments.push(EncodedSegment {
+            predecessors: predecessors.clone(),
+            original: to_original(predecessors, m.span),
+            encoded: encoded_span,
+            decoded: decoded_span,
+            decoded_value,
+            encodings,
+            depth,
+        })
+    }
+    segments
+}
+
+@derive(Copy)
+priv struct EncodingMatch {
+    priv kind: u64
+    priv precedence: u64
+    priv span: StartEnd
+}
+
+/// gitleaks' encodings regex, evaluated with Go's leftmost-first semantics by hand:
+/// `(%XX(?:.*%XX)?)|((?:U\+XXXX(?:\s|$))+|(?i)(?:\\{1,2}uXXXX)+)|([0-9A-Fa-f]{32,})|([\w/+-]{16,}={0,2})`.
+/// At each position the alternatives are tried in order and the first that matches wins; runs of
+/// hex and base64 bytes are tracked incrementally, so a scan is linear in `data`.
+priv fn scan_encodings(data: str) -> Vec<EncodingMatch> {
+    let b: [u8] = data
+    let n = b.len()
+    let all: Vec<EncodingMatch> = []
+    let hex_end: u64 = 0
+    let b64_end: u64 = 0
+    let p: u64 = 0
+    while p < n {
+        let c = b[p]
+        let found_kind: u64 = 0
+        let end: u64 = 0
+        if c == '%' && percent_at(b, p) {
+            found_kind = PERCENT_KIND
+            end = percent_end(b, p)
+        } else if c == 'U' || c == '\\' {
+            let u = unicode_end(b, p)
+            if u > p {
+                found_kind = UNICODE_KIND
+                end = u
+            }
+        }
+        if found_kind == 0 && is_hex_byte(c) {
+            if hex_end <= p {
+                hex_end = p
+                while hex_end < n && is_hex_byte(b[hex_end]) { hex_end += 1 }
+            }
+            if hex_end - p >= 32 {
+                found_kind = HEX_KIND
+                end = hex_end
+            }
+        }
+        if found_kind == 0 && is_b64_byte(c) {
+            if b64_end <= p {
+                b64_end = p
+                while b64_end < n && is_b64_byte(b[b64_end]) { b64_end += 1 }
+            }
+            if b64_end - p >= 16 {
+                found_kind = BASE64_KIND
+                end = b64_end
+                let pad: u64 = 0
+                while pad < 2 && end < n && b[end] == '=' {
+                    end += 1
+                    pad += 1
+                }
+            }
+        }
+        if found_kind == 0 {
+            p += 1
+            continue
+        }
+        all.push(EncodingMatch {
+            kind: found_kind,
+            precedence: precedence_of(found_kind),
+            span: StartEnd { start: p.to_i64(), end: end.to_i64() },
+        })
+        p = end
+    }
+    filter_encoding_matches(move all)
+}
+
+priv fn precedence_of(kind: u64) -> u64 {
+    if kind == PERCENT_KIND { 4 } else if kind == UNICODE_KIND { 3 } else if kind == HEX_KIND { 2 } else { 1 }
+}
+
+@inline(always)
+priv fn is_hex_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+@inline(always)
+priv fn is_b64_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '/' || c == '+' || c == '-'
+}
+
+priv fn percent_at(b: [u8], p: u64) -> bool { p + 2 < b.len() && b[p] == '%' && is_hex_byte(b[p + 1]) && is_hex_byte(b[p + 2]) }
+
+/// `%XX(?:.*%XX)?` from `p`: greedy `.*` reaches the last `%XX` that starts at or after `p + 3`
+/// on the same line (`.` stops at `\n`).
+priv fn percent_end(b: [u8], p: u64) -> u64 {
+    let end = p + 3
+    let q = p + 3
+    while q < b.len() && b[q] != '\n' {
+        if percent_at(b, q) {
+            end = q + 3
+        }
+        q += 1
+    }
+    end
+}
+
+@inline(always)
+priv fn is_go_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C }
+
+priv fn hex4_at(b: [u8], q: u64) -> bool {
+    q + 4 <= b.len() && is_hex_byte(b[q]) && is_hex_byte(b[q + 1]) && is_hex_byte(b[q + 2]) && is_hex_byte(b[q + 3])
+}
+
+/// The end of the unicode alternative at `p`, or `p` when it does not match there.
+priv fn unicode_end(b: [u8], p: u64) -> u64 {
+    let n = b.len()
+    // (?:U\+XXXX(?:\s|$))+
+    let q = p
+    loop {
+        if q + 1 < n && b[q] == 'U' && b[q + 1] == '+' && hex4_at(b, q + 2) {
+            let after = q + 6
+            if after < n && is_go_space(b[after]) {
+                q = after + 1
+                continue
+            }
+            if after == n {
+                q = after
+            }
+        }
+        break
+    }
+    if q > p {
+        return q
+    }
+    // (?i)(?:\\{1,2}u[0-9a-f]{4})+
+    let r = p
+    loop {
+        if r + 1 < n && b[r] == '\\' && b[r + 1] == '\\' && r + 2 < n && (b[r + 2] == 'u' || b[r + 2] == 'U') && hex4_at(b, r + 3) {
+            r += 7
+            continue
+        }
+        if r + 1 < n && b[r] == '\\' && (b[r + 1] == 'u' || b[r + 1] == 'U') && hex4_at(b, r + 2) {
+            r += 6
+            continue
+        }
+        break
+    }
+    r
+}
+
+/// gitleaks' encodings regex, kept to cross-check `scan_encodings` in tests.
+pub fn regex_encoding_spans(data: str) -> Vec<(u64, i64, i64)> {
+    let .Some(re) = compile_pattern(ENCODINGS_PATTERN) else { return [] }
+    let out: Vec<(u64, i64, i64)> = []
+    for m in find_encoding_matches(re, data) {
+        out.push((m.kind, m.span.start, m.span.end))
+    }
+    out
+}
+
+/// The hand-written scanner's spans, in the same shape.
+pub fn scanned_encoding_spans(data: str) -> Vec<(u64, i64, i64)> {
+    let out: Vec<(u64, i64, i64)> = []
+    for m in scan_encodings(data) {
+        out.push((m.kind, m.span.start, m.span.end))
+    }
+    out
+}
+
+priv fn find_encoding_matches(re: regex.Matcher, data: str) -> Vec<EncodingMatch> {
+    let all: Vec<EncodingMatch> = []
+    let from: u64 = 0
+    let bytes: [u8] = data
+    while from <= data.len() {
+        // The DFA finds the earliest match start cheaply; the Pike VM then only runs from there.
+        let .Some(sp) = regex.Matcher.find_bytes_at(re, bytes, from) else { break }
+        let .Some(c) = re.captures_at(data, sp.lo) else { break }
+        let .Some(full) = c.group(0) else { break }
+        for gi in 1..=4 {
+            if c.group(gi) is .Some(g) {
+                let kind = match gi {
+                    1 => PERCENT_KIND,
+                    2 => UNICODE_KIND,
+                    3 => HEX_KIND,
+                    _ => BASE64_KIND,
+                }
+                all.push(EncodingMatch {
+                    kind,
+                    precedence: 5 - gi,
+                    span: StartEnd { start: g.0.to_i64(), end: g.1.to_i64() },
+                })
+            }
+        }
+        from = if full.1 > full.0 { full.1 } else { full.1 + 1 }
+    }
+    filter_encoding_matches(move all)
+}
+
+/// Drop matches that overlap a neighbour of higher precedence.
+priv fn filter_encoding_matches(move all: Vec<EncodingMatch>) -> Vec<EncodingMatch> {
+    if all.len() <= 1 {
+        return all
+    }
+    let filtered: Vec<EncodingMatch> = []
+    for i in 0..all.len() {
+        let m = all[i]
+        let skip = false
+        if i > 0 {
+            let prev = all[i - 1]
+            if encoding_match_overlaps(m, prev) && prev.precedence > m.precedence {
+                skip = true
+            }
+        }
+        if i + 1 < all.len() {
+            let next = all[i + 1]
+            if encoding_match_overlaps(m, next) && next.precedence > m.precedence {
+                skip = true
+            }
+        }
+        if !skip {
+            filtered.push(m)
+        }
+    }
+    filtered
+}
+
+priv fn encoding_match_overlaps(a: EncodingMatch, b: EncodingMatch) -> bool {
+    se_overlaps(a.span, b.span)
+}
+
+priv fn decode_kind(u: UnicodePatterns, kind: u64, encoded: str) -> str {
+    if kind == PERCENT_KIND {
+        return decode_percent(encoded)
+    }
+    if kind == UNICODE_KIND {
+        return decode_unicode(encoded, u)
+    }
+    if kind == HEX_KIND {
+        return decode_hex(encoded)
+    }
+    decode_base64(encoded)
+}
+
+/// The segments whose decoded span overlaps `[start, end)`.
+pub fn segments_with_decoded_overlap(segments: Vec<EncodedSegment>, start: u64, end: u64) -> Vec<EncodedSegment> {
+    let wanted = StartEnd { start: start.to_i64(), end: end.to_i64() }
+    let out: Vec<EncodedSegment> = []
+    for s in segments {
+        if se_overlaps(s.decoded, wanted) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Map a match in decoded text back to the original text.
+pub fn adjust_match_index(segments: Vec<EncodedSegment>, start: u64, end: u64) -> (u64, u64) {
+    if segments.len() == 0 {
+        return (start, end)
+    }
+    let adjusted = to_original(segments, StartEnd { start: start.to_i64(), end: end.to_i64() })
+    (nonnegative(adjusted.start), nonnegative(adjusted.end))
+}
+
+/// `decoded:<kind>` tags plus `decode-depth:<n>`.
+pub fn tags(segments: Vec<EncodedSegment>) -> Vec<str> {
+    if segments.len() == 0 {
+        return []
+    }
+    let encodings = segments[0].encodings
+    for i in 1..segments.len() {
+        encodings |= segments[i].encodings
+    }
+    let out: Vec<str> = []
+    if encodings & PERCENT_KIND != 0 { out.push("decoded:percent") }
+    if encodings & UNICODE_KIND != 0 { out.push("decoded:unicode") }
+    if encodings & HEX_KIND != 0 { out.push("decoded:hex") }
+    if encodings & BASE64_KIND != 0 { out.push("decoded:base64") }
+    out.push("decode-depth:${segments[0].depth}")
+    out
+}
+
+/// The line of decoded text around the segments.
+pub fn current_line(segments: Vec<EncodedSegment>, current_raw: str) -> str {
+    if segments.len() == 0 {
+        return current_raw.clone()
+    }
+    let decoded = segments[0].decoded
+    for i in 1..segments.len() {
+        decoded = se_merge(decoded, segments[i].decoded)
+    }
+    let b: [u8] = current_raw
+    let start: u64 = 0
+    let i = decoded.start
+    while i >= 0 {
+        let at = nonnegative(i)
+        if at < b.len() && b[at] == '\n' {
+            start = at
+            break
+        }
+        if i == 0 {
+            break
+        }
+        i -= 1
+    }
+    let end = current_raw.len()
+    let j = nonnegative(decoded.end)
+    while j < end {
+        if b[j] == '\n' {
+            end = j
+            break
+        }
+        j += 1
+    }
+    slice_text(current_raw, start, end)
+}
+
+priv fn to_original(predecessors: Vec<EncodedSegment>, decoded: StartEnd) -> StartEnd {
+    if predecessors.len() == 0 {
+        return decoded
+    }
+    let encoded = StartEnd {}
+    for p in predecessors {
+        if !se_overlaps(p.decoded, decoded) {
+            continue
+        }
+        if se_contains(p.decoded, decoded) {
+            return p.original
+        }
+        let mapped = se_add(p.encoded, se_overflow(p.decoded, decoded))
+        if encoded.end == 0 {
+            encoded = mapped
+        } else {
+            encoded = se_merge(encoded, mapped)
+        }
+    }
+    if encoded.end == 0 {
+        return decoded
+    }
+    to_original(predecessors[0].predecessors, encoded)
+}
+
+priv fn printable_ascii(b: u8) -> bool {
+    b > 8 && b < 127
+}
+
+priv fn all_printable_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if !printable_ascii(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+priv fn has_digit(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b >= '0' && b <= '9' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_hex(encoded: str) -> str {
+    let b: [u8] = encoded
+    if b.len() % 2 != 0 || !has_digit(b) {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() / 2)
+    let i: u64 = 0
+    while i < b.len() {
+        let n1 = hex_nibble(b[i])
+        let n2 = hex_nibble(b[i + 1])
+        if n1 == 255 || n2 == 255 {
+            return ""
+        }
+        let value = (n1 << 4) | n2
+        if !printable_ascii(value) {
+            return ""
+        }
+        out.push_byte(value)
+        i += 2
+    }
+    utf8_substitute(out.view_of())
+}
+
+priv fn decode_percent(encoded: str) -> str {
+    let b: [u8] = encoded
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            let n1 = hex_nibble(b[i + 1])
+            let n2 = hex_nibble(b[i + 2])
+            if n1 != 255 && n2 != 255 {
+                let value = (n1 << 4) | n2
+                if !printable_ascii(value) {
+                    return ""
+                }
+                out.push_byte(value)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    utf8_substitute(out.view_of())
+}
+
+priv fn likely_base64_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '-' || b == '_'
+}
+
+priv fn decode_base64(encoded: str) -> str {
+    let b: [u8] = encoded
+    let likely = for c in b {
+        if likely_base64_byte(c) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !likely {
+        return ""
+    }
+    if decode_base64_bytes(encoded, false, true) is .Some(decoded) {
+        if all_printable_ascii(decoded.view_of()) {
+            return utf8_substitute(decoded.view_of())
+        }
+    }
+    if decode_base64_bytes(encoded, true, false) is .Some(decoded) {
+        if all_printable_ascii(decoded.view_of()) {
+            return utf8_substitute(decoded.view_of())
+        }
+    }
+    ""
+}
+
+priv fn base64_value(b: u8, url: bool) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b - 'A' }
+    if b >= 'a' && b <= 'z' { return b - 'a' + 26 }
+    if b >= '0' && b <= '9' { return b - '0' + 52 }
+    if url {
+        if b == '-' { return 62 }
+        if b == '_' { return 63 }
+    } else {
+        if b == '+' { return 62 }
+        if b == '/' { return 63 }
+    }
+    255
+}
+
+priv fn push_base64_bytes(mut out: Vec<u8>, vals: [u8; 4], count: u64) {
+    let n = (vals[0].to_u32() << 18) | (vals[1].to_u32() << 12) | (vals[2].to_u32() << 6) | vals[3].to_u32()
+    if count > 0 {
+        out.push(((n >> 16) & 255).to_u8())
+    }
+    if count > 1 {
+        out.push(((n >> 8) & 255).to_u8())
+    }
+    if count > 2 {
+        out.push((n & 255).to_u8())
+    }
+}
+
+priv fn decode_base64_bytes(encoded: str, url: bool, padded: bool) -> Option<Vec<u8>> {
+    let input: [u8] = encoded
+    let clean: Vec<u8> = []
+    for c in input {
+        if c != '\r' && c != '\n' {
+            clean.push(c)
+        }
+    }
+    if padded && clean.len() % 4 != 0 {
+        return .None
+    }
+    if !padded && clean.len() % 4 == 1 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let full_groups = clean.len() / 4
+    for gi in 0..full_groups {
+        let base = gi * 4
+        let vals = [0u8; 4]
+        let pads: u64 = 0
+        let valid = true
+        for pos in 0..4 {
+            let c = clean[base + pos]
+            if c == '=' {
+                if !padded || pos < 2 || gi + 1 != full_groups {
+                    valid = false
+                }
+                pads += 1
+            } else {
+                if pads > 0 {
+                    valid = false
+                }
+                let v = base64_value(c, url)
+                if v == 255 {
+                    valid = false
+                }
+                vals[pos] = v
+            }
+        }
+        if !valid || pads > 2 {
+            return .None
+        }
+        push_base64_bytes(mut out, vals, 3 - pads)
+    }
+    if padded {
+        return .Some(out)
+    }
+    let rem = clean.len() % 4
+    if rem == 0 {
+        return .Some(out)
+    }
+    let vals = [0u8; 4]
+    let base = full_groups * 4
+    for pos in 0..rem {
+        let v = base64_value(clean[base + pos], url)
+        if v == 255 {
+            return .None
+        }
+        vals[pos] = v
+    }
+    push_base64_bytes(mut out, vals, rem - 1)
+    .Some(out)
+}
+
+priv fn decode_unicode(encoded: str, u: UnicodePatterns) -> str {
+    if u.multi_codepoint is .Some(re) {
+        let matches = all_match_text(re, encoded)
+        if matches.len() > 0 {
+            let out = encoded.clone()
+            for m in matches {
+                let decoded = decode_multi_codepoint(m)
+                if !decoded.is_empty() && decoded != m {
+                    out = replace_first(out, m, decoded)
+                }
+            }
+            return out
+        }
+    }
+    if u.multi_escape is .Some(re) {
+        let matches = all_match_text(re, encoded)
+        if matches.len() > 0 {
+            let out = encoded.clone()
+            for m in matches {
+                let decoded = decode_multi_escape(m, u)
+                if !decoded.is_empty() && decoded != m {
+                    out = replace_first(out, m, decoded)
+                }
+            }
+            return out
+        }
+    }
+    let result = ""
+    let has_codepoint = if u.codepoint is .Some(re) { has_match(re, encoded) } else { false }
+    if has_codepoint {
+        if u.codepoint is .Some(re) {
+            result = decode_individual_codepoints(encoded, re)
+        }
+    }
+    let has_escape = if u.escape is .Some(re) { has_match(re, encoded) } else { false }
+    if result.len() == 0 || has_escape {
+        if u.escape is .Some(re) {
+            if result.len() > 0 {
+                result = decode_individual_escapes(result, re)
+            } else {
+                result = decode_individual_escapes(encoded, re)
+            }
+        }
+    }
+    if result.len() == 0 || result == encoded {
+        return encoded.clone()
+    }
+    result
+}
+
+priv fn has_match(re: regex.Matcher, text: str) -> bool {
+    re.captures_at(text, 0).is_some()
+}
+
+priv fn all_match_text(re: regex.Matcher, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from <= text.len() {
+        let .Some(c) = re.captures_at(text, from) else { break }
+        let .Some(full) = c.group(0) else { break }
+        out.push(slice_text(text, full.0, full.1))
+        from = if full.1 > full.0 { full.1 } else { full.1 + 1 }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct CaptureMatch {
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv group_start: u64 = 0
+    priv group_end: u64 = 0
+}
+
+priv fn capture_matches(re: regex.Matcher, text: str) -> Vec<CaptureMatch> {
+    let out: Vec<CaptureMatch> = []
+    let from: u64 = 0
+    while from <= text.len() {
+        let .Some(c) = re.captures_at(text, from) else { break }
+        let .Some(full) = c.group(0) else { break }
+        if c.group(1) is .Some(g) {
+            out.push(CaptureMatch { start: full.0, end: full.1, group_start: g.0, group_end: g.1 })
+        }
+        from = if full.1 > full.0 { full.1 } else { full.1 + 1 }
+    }
+    out
+}
+
+priv fn decode_multi_codepoint(sequence: str) -> str {
+    if sequence.is_empty() {
+        return ""
+    }
+    let parts = std.text.split_whitespace(sequence)
+    if parts.len() == 0 {
+        return sequence.clone()
+    }
+    let out = ""
+    let decoded: u64 = 0
+    for cp in parts {
+        if !cp.starts_with("U+") || cp.len() < 6 {
+            continue
+        }
+        if parse_hex4(slice_text(cp, 2, cp.len())) is .Some(value) {
+            out.push_scalar(value)
+            decoded += 1
+        }
+    }
+    if decoded == 0 {
+        return sequence.clone()
+    }
+    out
+}
+
+priv fn decode_multi_escape(sequence: str, u: UnicodePatterns) -> str {
+    if sequence.is_empty() {
+        return ""
+    }
+    let .Some(re) = u.escape else { return sequence.clone() }
+    let matches = capture_matches(re, sequence)
+    if matches.len() == 0 {
+        return sequence.clone()
+    }
+    let out = ""
+    let decoded: u64 = 0
+    for m in matches {
+        if parse_hex4(slice_text(sequence, m.group_start, m.group_end)) is .Some(value) {
+            out.push_scalar(value)
+            decoded += 1
+        }
+    }
+    if decoded == 0 {
+        return sequence.clone()
+    }
+    out
+}
+
+priv fn decode_individual_codepoints(input: str, re: regex.Matcher) -> str {
+    let matches = capture_matches(re, input)
+    if matches.len() == 0 {
+        return input.clone()
+    }
+    let current = input.clone()
+    let i = matches.len()
+    while i > 0 {
+        i -= 1
+        let m = matches[i]
+        let end = m.end
+        let b: [u8] = current
+        if end != m.group_end && end < current.len() && b[end - 1] == ' ' {
+            end -= 1
+        }
+        if parse_hex4(slice_text(current, m.group_start, m.group_end)) is .Some(value) {
+            let replacement = std.text.from_scalar(value)
+            current = replace_range(current, m.start, end, replacement)
+        }
+    }
+    current
+}
+
+priv fn decode_individual_escapes(input: str, re: regex.Matcher) -> str {
+    let matches = capture_matches(re, input)
+    if matches.len() == 0 {
+        return input.clone()
+    }
+    let current = input.clone()
+    let i = matches.len()
+    while i > 0 {
+        i -= 1
+        let m = matches[i]
+        if parse_hex4(slice_text(current, m.group_start, m.group_end)) is .Some(value) {
+            let replacement = std.text.from_scalar(value)
+            current = replace_range(current, m.start, m.group_end, replacement)
+        }
+    }
+    current
+}
+
+priv fn parse_hex4(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len() != 4 {
+        return .None
+    }
+    let out: u32 = 0
+    for c in b {
+        let n = hex_nibble(c)
+        if n == 255 {
+            return .None
+        }
+        out = (out << 4) | n.to_u32()
+    }
+    .Some(out)
+}
+
+priv fn replace_first(text: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() {
+        return text.clone()
+    }
+    if (try text.find(needle)) is .Ok(at) {
+        return replace_range(text, at, at + needle.len(), replacement)
+    }
+    text.clone()
+}
+
+priv fn replace_range(text: str, start: u64, end: u64, replacement: str) -> str {
+    let out = slice_text(text, 0, start)
+    out.push(replacement)
+    out.push(slice_text(text, end, text.len()))
+    out
+}
+
+/// `text[lo..hi]`, clamped and widened to character boundaries so it never traps.
+priv fn slice_text(text: str, lo: u64, hi: u64) -> str {
+    let n = text.len()
+    let a = text.floor_char_boundary(std.num.min(lo, n))
+    let z = std.num.min(std.num.max(hi, a), n)
+    while z < n && !text.is_char_boundary(z) { z += 1 }
+    let v: view str = text[a..z]
+    v.to_owned()
+}
+
+/// Make valid UTF-8 without changing the byte length: every ill-formed byte becomes 0x1A.
+priv fn utf8_substitute(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0 = bytes[i]
+        if b0 < 128 {
+            out.push_byte(b0)
+            i += 1
+            continue
+        }
+        let width: u64 = if b0 >= 194 && b0 <= 223 {
+            2
+        } else if b0 >= 224 && b0 <= 239 {
+            3
+        } else if b0 >= 240 && b0 <= 244 {
+            4
+        } else {
+            0
+        }
+        let valid = width > 0 && i + width <= bytes.len()
+        if valid {
+            let b1 = bytes[i + 1]
+            if b1 < 128 || b1 > 191 {
+                valid = false
+            } else if b0 == 224 && b1 < 160 {
+                valid = false
+            } else if b0 == 237 && b1 > 159 {
+                valid = false
+            } else if b0 == 240 && b1 < 144 {
+                valid = false
+            } else if b0 == 244 && b1 > 143 {
+                valid = false
+            }
+        }
+        if valid {
+            for j in 1..width {
+                let bx = bytes[i + j]
+                if bx < 128 || bx > 191 {
+                    valid = false
+                }
+            }
+        }
+        if valid {
+            out.push_bytes(bytes[i..i + width])
+            i += width
+        } else {
+            out.push_byte(26)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}

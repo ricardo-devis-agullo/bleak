@@ -1,0 +1,212 @@
+namespace bleak.sources
+
+/// Whether `buf` is one of the types h2non/filetype v1.1.3 classifies in MIME type
+/// `application`: its archive, document, font and application matcher sets.
+/// gitleaks skips every file whose first chunk matches one of these.
+pub fn is_application_binary(buf: [u8]) -> bool {
+    archive_or_document_binary(buf) || font_binary(buf) || application_binary(buf)
+}
+
+priv fn archive_or_document_binary(buf: [u8]) -> bool {
+    is_epub(buf) || is_zip(buf) || is_tar(buf) || is_rar(buf) ||
+    has_prefix(buf, b"\x1f\x8b\x08") || // gzip
+    has_prefix(buf, b"BZh") ||
+    has_prefix(buf, b"7z\xbc\xaf\x27\x1c") ||
+    has_prefix(buf, b"\xfd7zXZ\x00") ||
+    is_zstd(buf) ||
+    has_prefix(buf, b"%PDF") ||
+    has_prefix(buf, b"MZ") ||
+    is_swf(buf) ||
+    has_prefix(buf, b"{\\rtf") ||
+    is_eot(buf) ||
+    has_prefix(buf, b"%!") ||
+    has_prefix(buf, b"SQLi") ||
+    has_prefix(buf, b"NES\x1a") ||
+    has_prefix(buf, b"Cr24") ||
+    is_cab(buf) ||
+    has_prefix(buf, b"!<arch>\x0adebian-binary") ||
+    has_prefix(buf, b"!<arch>") ||
+    is_compress_z(buf) ||
+    has_prefix(buf, b"LZIP") ||
+    is_rpm(buf) ||
+    is_elf(buf) ||
+    is_dcm(buf) ||
+    is_iso(buf) ||
+    is_macho(buf) ||
+    is_office_document(buf)
+}
+
+priv fn font_binary(buf: [u8]) -> bool {
+    is_woff(buf) || is_woff2(buf) || is_ttf(buf) || is_otf(buf)
+}
+
+priv fn application_binary(buf: [u8]) -> bool {
+    is_wasm(buf) || is_dex(buf) || is_dey(buf)
+}
+
+priv fn has_prefix(buf: [u8], prefix: [u8]) -> bool {
+    buf.len() >= prefix.len() && buf[..prefix.len()] == prefix
+}
+
+priv fn is_epub(buf: [u8]) -> bool {
+    has_prefix(buf, b"PK\x03\x04mimetypeapplication/epub+zip")
+}
+
+priv fn is_zip(buf: [u8]) -> bool {
+    buf.len() > 3 && buf[0] == 0x50 && buf[1] == 0x4B &&
+        (buf[2] == 0x03 || buf[2] == 0x05 || buf[2] == 0x07) &&
+        (buf[3] == 0x04 || buf[3] == 0x06 || buf[3] == 0x08)
+}
+
+priv fn is_tar(buf: [u8]) -> bool {
+    buf.len() > 261 && buf[257] == 0x75 && buf[258] == 0x73 && buf[259] == 0x74 && buf[260] == 0x61 && buf[261] == 0x72
+}
+
+priv fn is_rar(buf: [u8]) -> bool {
+    buf.len() > 6 && buf[0] == 0x52 && buf[1] == 0x61 && buf[2] == 0x72 && buf[3] == 0x21 &&
+        buf[4] == 0x1A && buf[5] == 0x07 && (buf[6] == 0x00 || buf[6] == 0x01)
+}
+
+priv fn is_swf(buf: [u8]) -> bool {
+    buf.len() > 2 && (buf[0] == 0x43 || buf[0] == 0x46) && buf[1] == 0x57 && buf[2] == 0x53
+}
+
+priv fn is_eot(buf: [u8]) -> bool {
+    buf.len() > 35 && buf[34] == 0x4C && buf[35] == 0x50 &&
+        ((buf[8] == 0x02 && buf[9] == 0x00 && buf[10] == 0x01) ||
+         (buf[8] == 0x01 && buf[9] == 0x00 && buf[10] == 0x00) ||
+         (buf[8] == 0x02 && buf[9] == 0x00 && buf[10] == 0x02))
+}
+
+priv fn is_cab(buf: [u8]) -> bool {
+    buf.len() > 3 && ((buf[0] == 0x4D && buf[1] == 0x53 && buf[2] == 0x43 && buf[3] == 0x46) ||
+        (buf[0] == 0x49 && buf[1] == 0x53 && buf[2] == 0x63 && buf[3] == 0x28))
+}
+
+priv fn is_compress_z(buf: [u8]) -> bool {
+    buf.len() > 1 && buf[0] == 0x1F && (buf[1] == 0xA0 || buf[1] == 0x9D)
+}
+
+priv fn is_rpm(buf: [u8]) -> bool {
+    buf.len() > 96 && buf[0] == 0xED && buf[1] == 0xAB && buf[2] == 0xEE && buf[3] == 0xDB
+}
+
+priv fn is_elf(buf: [u8]) -> bool {
+    buf.len() > 52 && buf[0] == 0x7F && buf[1] == 0x45 && buf[2] == 0x4C && buf[3] == 0x46
+}
+
+priv fn is_dcm(buf: [u8]) -> bool {
+    buf.len() > 131 && buf[128] == 0x44 && buf[129] == 0x49 && buf[130] == 0x43 && buf[131] == 0x4D
+}
+
+priv fn is_iso(buf: [u8]) -> bool {
+    buf.len() > 32773 && buf[32769] == 0x43 && buf[32770] == 0x44 && buf[32771] == 0x30 && buf[32772] == 0x30 && buf[32773] == 0x31
+}
+
+priv fn is_macho(buf: [u8]) -> bool {
+    buf.len() > 3 && ((buf[0] == 0xFE && buf[1] == 0xED && buf[2] == 0xFA && (buf[3] == 0xCF || buf[3] == 0xCE)) ||
+        (buf[0] == 0xBE && buf[1] == 0xBA && buf[2] == 0xFE && buf[3] == 0xCA) ||
+        ((buf[0] == 0xCF || buf[0] == 0xCE) && buf[1] == 0xFA && buf[2] == 0xED && buf[3] == 0xFE) ||
+        (buf[0] == 0xCA && buf[1] == 0xFE && buf[2] == 0xBA && buf[3] == 0xBE))
+}
+
+priv fn is_zstd(buf: [u8]) -> bool {
+    if has_prefix(buf, b"\x28\xb5\x2f\xfd") {
+        return true
+    }
+    if buf.len() < 8 {
+        return false
+    }
+    let magic = buf[0].to_u64() | (buf[1].to_u64() << 8) | (buf[2].to_u64() << 16) | (buf[3].to_u64() << 24)
+    if magic & 0xFFFFFFF0 != 0x184D2A50 {
+        return false
+    }
+    let user_len = buf[4].to_u64() | (buf[5].to_u64() << 8) | (buf[6].to_u64() << 16) | (buf[7].to_u64() << 24)
+    if buf.len() < 8 + user_len {
+        return false
+    }
+    is_zstd(buf[8 + user_len..])
+}
+
+priv fn is_office_document(buf: [u8]) -> bool {
+    if buf.len() <= 3 || buf[0] != 0xD0 || buf[1] != 0xCF || buf[2] != 0x11 || buf[3] != 0xE0 {
+        return false
+    }
+    if buf.len() <= 513 {
+        return true
+    }
+    (buf[512] == 0xEC && buf[513] == 0xA5) ||
+        (buf[512] == 0x09 && buf[513] == 0x08) ||
+        (buf[512] == 0xA0 && buf[513] == 0x46)
+}
+
+priv fn is_woff(buf: [u8]) -> bool {
+    buf.len() > 7 && buf[0] == 0x77 && buf[1] == 0x4F && buf[2] == 0x46 && buf[3] == 0x46 &&
+        buf[4] == 0x00 && buf[5] == 0x01 && buf[6] == 0x00 && buf[7] == 0x00
+}
+
+priv fn is_woff2(buf: [u8]) -> bool {
+    buf.len() > 7 && buf[0] == 0x77 && buf[1] == 0x4F && buf[2] == 0x46 && buf[3] == 0x32 &&
+        buf[4] == 0x00 && buf[5] == 0x01 && buf[6] == 0x00 && buf[7] == 0x00
+}
+
+priv fn is_ttf(buf: [u8]) -> bool {
+    buf.len() > 4 && buf[0] == 0x00 && buf[1] == 0x01 && buf[2] == 0x00 && buf[3] == 0x00 && buf[4] == 0x00
+}
+
+priv fn is_otf(buf: [u8]) -> bool {
+    buf.len() > 4 && buf[0] == 0x4F && buf[1] == 0x54 && buf[2] == 0x54 && buf[3] == 0x4F && buf[4] == 0x00
+}
+
+priv fn is_wasm(buf: [u8]) -> bool {
+    buf.len() >= 8 && buf[0] == 0x00 && buf[1] == 0x61 && buf[2] == 0x73 && buf[3] == 0x6D &&
+        buf[4] == 0x01 && buf[5] == 0x00 && buf[6] == 0x00 && buf[7] == 0x00
+}
+
+priv fn is_dex(buf: [u8]) -> bool {
+    buf.len() > 36 && buf[0] == 0x64 && buf[1] == 0x65 && buf[2] == 0x78 && buf[3] == 0x0A && buf[36] == 0x70
+}
+
+priv fn is_dey(buf: [u8]) -> bool {
+    if buf.len() <= 100 || buf[0] != 0x64 || buf[1] != 0x65 || buf[2] != 0x79 || buf[3] != 0x0A {
+        return false
+    }
+    is_dex(buf[40..100])
+}
+
+test "application binary magic matches archives documents executables and fonts" {
+    assert is_application_binary(b"PK\x03\x04rest")
+    assert is_application_binary(b"\x1f\x8b\x08rest")
+    assert is_application_binary(b"7z\xbc\xaf\x27\x1crest")
+    assert is_application_binary(b"%PDF-1.7")
+    assert is_application_binary(b"MZrest")
+    let elf: Vec<u8> = Vec.filled(53, 0x20)
+    elf[0] = 0x7F
+    elf[1] = 0x45
+    elf[2] = 0x4C
+    elf[3] = 0x46
+    assert is_application_binary(elf)
+    assert is_application_binary(b"SQLitest")
+    assert is_application_binary(b"wOFF\x00\x01\x00\x00")
+    assert is_application_binary(b"\x00asm\x01\x00\x00\x00")
+    assert !is_application_binary("plain source code\n")
+    assert !is_application_binary(b"")
+}
+
+test "tar iso dex and macho application magic matches" {
+    let tar: Vec<u8> = Vec.filled(300, 0x20)
+    tar[257] = 0x75
+    tar[258] = 0x73
+    tar[259] = 0x74
+    tar[260] = 0x61
+    tar[261] = 0x72
+    assert is_application_binary(tar)
+    let dex: Vec<u8> = Vec.filled(40, 0x20)
+    dex[0] = 0x64
+    dex[1] = 0x65
+    dex[2] = 0x78
+    dex[3] = 0x0A
+    dex[36] = 0x70
+    assert is_application_binary(dex)
+    assert is_application_binary(b"\xfe\xed\xfa\xcf")
+}

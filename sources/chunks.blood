@@ -1,0 +1,125 @@
+namespace bleak.sources
+
+priv const CHUNK_SIZE: u64 = DEFAULT_BUFFER_SIZE
+priv const MAX_PEEK: u64 = MAX_PEEK_SIZE
+/// `bufio.NewReader`'s default buffer, which shapes the chunks gitleaks reads after a peek.
+priv const BUFIO_SIZE: u64 = 4096
+
+/// The fragments gitleaks' `File.fileFragments` cuts from `data`: half-open byte ranges that
+/// cover it in order. Simulates its `bufio.Reader` over an `os.File`: a 100 KB `Read` comes
+/// straight from the file when nothing is buffered and otherwise returns only what the 4 KB
+/// buffer still holds, and `readUntilSafeBoundary` peeks up to 25 KB more, byte by byte,
+/// until two newlines end the chunk.
+pub fn chunk_ranges(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let file_pos: u64 = 0
+    let buf_lo: u64 = 0
+    let buf_hi: u64 = 0
+    let n = data.len()
+    loop {
+        // Read(p) with len(p) = CHUNK_SIZE.
+        let lo = if buf_lo < buf_hi { buf_lo } else { file_pos }
+        let got: u64 = 0
+        if buf_lo < buf_hi {
+            got = std.num.min(CHUNK_SIZE, buf_hi - buf_lo)
+            buf_lo += got
+        } else {
+            got = std.num.min(CHUNK_SIZE, n - file_pos)
+            file_pos += got
+            buf_lo = file_pos
+            buf_hi = file_pos
+        }
+        if got == 0 {
+            break
+        }
+        let hi = lo + got
+        if !ends_safely(data, lo, hi) {
+            let count: u64 = 0
+            loop {
+                let last = data[hi - 1]
+                if last == '\n' {
+                    count += 1
+                    if count >= 2 { break }
+                } else if !is_space(last) {
+                    count = 0
+                }
+                if hi - (lo + got) >= MAX_PEEK { break }
+                // ReadByte: refill the 4 KB buffer from the file when it is empty.
+                if buf_lo >= buf_hi {
+                    let fill = std.num.min(BUFIO_SIZE, n - file_pos)
+                    if fill == 0 { break }
+                    buf_lo = file_pos
+                    buf_hi = file_pos + fill
+                    file_pos += fill
+                }
+                buf_lo += 1
+                hi += 1
+            }
+        }
+        out.push((lo, hi))
+    }
+    out
+}
+
+/// Whether `data[lo..hi]` already ends in two newlines separated only by whitespace.
+priv fn ends_safely(data: [u8], lo: u64, hi: u64) -> bool {
+    if !is_space(data[hi - 1]) {
+        return false
+    }
+    let count: u64 = 0
+    let i = hi
+    while i > lo {
+        i -= 1
+        let c = data[i]
+        if c == '\n' {
+            count += 1
+            if count >= 2 { return true }
+        } else if !is_space(c) {
+            return false
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { is_space_byte(c) }
+
+test "chunks cover the input in order" {
+    let data = std.bytes.Bytes.new()
+    for i in 0..30000 {
+        data.push_str("abcdefgh")
+        if i % 997 == 0 { data.push_str("\n\n") }
+    }
+    let b: [u8] = data.view_of()
+    let cs = chunk_ranges(b)
+    let at: u64 = 0
+    for c in cs {
+        assert c.0 == at
+        assert c.1 > c.0
+        at = c.1
+    }
+    assert at == b.len()
+    assert cs.len() > 2
+}
+
+test "chunks match gitleaks after a peek drains part of bufio's buffer" {
+    // Expected ranges and start lines come from gitleaks' own sources.File on the same bytes.
+    let data = std.bytes.Bytes.new()
+    for _ in 0..99990 { data.push_byte('a') }
+    data.push_byte('\n')
+    for _ in 0..3000 { data.push_byte('b') }
+    data.push_str("\n\n")
+    for _ in 0..1500 {
+        for _ in 0..70 { data.push_byte('c') }
+        data.push_byte('\n')
+    }
+    let b: [u8] = data.view_of()
+    let got = chunk_ranges(b)
+    let want: Vec<(u64, u64)> = [(0, 102993), (102993, 129096), (129096, 157768), (157768, 186440), (186440, 209493)]
+    assert got == want
+    let lines: Vec<i64> = []
+    for f in fragments_from_bytes(b, "quirk.txt", "") {
+        lines.push(f.start_line)
+    }
+    assert lines == [1, 4, 371, 775, 1179]
+}

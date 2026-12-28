@@ -1,0 +1,53 @@
+namespace bleak.prof
+
+/// Developer tool: per-rule time over a directory, single-threaded, on gitleaks' fragments.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let root = if args.len() > 0 { args[0].clone() } else { "." }
+        let cfg = bleak.config.load_default() catch { e => { std.sys.Stdio.eprintln(e.msg); return 2 } }
+        let d = bleak.detect.Detector.new(cfg, bleak.detect.Options { max_decode_depth: 0 })
+        let targets = bleak.sources.walk(root, d.config, bleak.sources.WalkOptions {})
+        let n = d.config.rules.len()
+        let times: Vec<u64> = Vec.filled(n, 0u64)
+        let runs: Vec<u64> = Vec.filled(n, 0u64)
+        let kw_ns: u64 = 0
+        let dec_ns: u64 = 0
+        let bytes: u64 = 0
+        let frags: u64 = 0
+        let selected: u64 = 0
+        let sc = d.scratch()
+        for t in targets {
+            for fr in bleak.sources.read_fragments(t, bleak.sources.FileOptions {}) {
+                bytes += fr.raw.len()
+                frags += 1
+                let t0 = std.perf.now_ns()
+                let active = d.active_rules(fr.raw, mut sc)
+                kw_ns += std.perf.now_ns() - t0
+                selected += active.len()
+                for ri in active {
+                    let t1 = std.perf.now_ns()
+                    let segs: Vec<bleak.codec.EncodedSegment> = []
+                    let _ = d.detect_rule(fr, fr.raw, ri, segs, mut sc)
+                    times[ri] += std.perf.now_ns() - t1
+                    runs[ri] += 1
+                }
+                let t2 = std.perf.now_ns()
+                let decoder = bleak.codec.Decoder.new()
+                let none: Vec<bleak.codec.EncodedSegment> = []
+                let _ = decoder.decode(fr.raw, none)
+                dec_ns += std.perf.now_ns() - t2
+            }
+        }
+        let order: Vec<u64> = [i for i in 0..n]
+        order.sort_by { a, b => times[b].cmp(times[a]) }
+        let total: u64 = 0
+        for t in times { total += t }
+        std.sys.Stdio.eprintln("bytes=$bytes fragments=$frags rules_selected=$selected keyword_scan=${kw_ns / 1000000}ms rules_total=${total / 1000000}ms decode_pass1=${dec_ns / 1000000}ms")
+        for k in 0..std.num.min(25, n) {
+            let i = order[k]
+            std.sys.Stdio.eprintln("${times[i] / 1000000}ms runs=${runs[i]} ${d.config.rules[i].id}")
+        }
+        0
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "bleak-benchmark-corpus",
+  "private": true,
+  "description": "Pinned public npm inputs for the bleak/gitleaks benchmark. These packages are benchmark inputs only.",
+  "dependencies": {
+    "@babel/core": "7.26.10",
+    "lodash": "4.17.21",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "rxjs": "7.8.2",
+    "three": "0.175.0",
+    "typescript": "5.8.3",
+    "vite": "6.2.5"
+  }
+}

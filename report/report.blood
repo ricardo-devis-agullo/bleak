@@ -1,0 +1,13 @@
+namespace bleak.report
+
+/// Write findings in one of gitleaks' report formats. `template` is deliberately not supported.
+pub fn write(format: str, findings: Vec<bleak.Finding>, cfg: bleak.config.Config, mut out: std.bytes.Bytes) fails { ReportError } {
+    match format {
+        "json" => write_json(findings, mut out)?,
+        "csv" => write_csv(findings, mut out),
+        "sarif" => write_sarif(findings, cfg, mut out),
+        "junit" => write_junit(findings, mut out),
+        "template" => fail ReportError { msg: "template reports are not supported by bleak" },
+        _ => fail ReportError { msg: "unknown report format $format" },
+    }
+}

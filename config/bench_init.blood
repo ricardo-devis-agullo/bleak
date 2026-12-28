@@ -1,0 +1,75 @@
+namespace bleak.config
+
+/// Developer tool: where configuration loading spends its time.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t0 = std.perf.now_ns()
+        let doc = toml.parse(DEFAULT_CONFIG) catch { _ => return 2 }
+        let t1 = std.perf.now_ns()
+        let rules = array_field(doc, "rules")
+        let srcs: Vec<str> = []
+        let per: Vec<(u64, str)> = []
+        let total_rx: u64 = 0
+        let total_core: u64 = 0
+        let total_al: u64 = 0
+        let total_rt: u64 = 0
+        let pike: u64 = 0
+        let diff: u64 = 0
+        for rv in rules {
+            let src = str_field(rv, "regex")
+            let id = str_field(rv, "id")
+            if !src.is_empty() {
+                srcs.push(src.clone())
+                let a = std.perf.now_ns()
+                let m = compile_regex(src) catch { _ => return 3 }
+                let b = std.perf.now_ns()
+                if m.uses_pike() { pike += 1 }
+                total_rx += b - a
+                let c = b
+                if split_semi_generic(src) is .Some((core, _n)) {
+                    srcs.push(core.clone())
+                    let _ = try compile_regex(core)
+                    // The full regex of a rule with a core only serves captures: compile it for the Pike VM directly.
+                    let r0 = std.perf.now_ns()
+                    let rt = regex.Matcher.compile_with_unicode(go_syntax(src), regex.ascii(), regex.CompileOptions { budget: .Runtime }) catch { _ => return 4 }
+                    total_rt += std.perf.now_ns() - r0
+                    if rt.uses_pike() != m.uses_pike() { diff += 1 }
+                }
+                let d = std.perf.now_ns()
+                total_core += d - c
+                per.push((d - a, id))
+            }
+            let e = std.perf.now_ns()
+            for av in array_field(rv, "allowlists") {
+                let _ = try translate_allowlist(Precompiled {}, av)
+            }
+            total_al += std.perf.now_ns() - e
+        }
+        let t3 = std.perf.now_ns()
+        let p = translate(Precompiled {}, doc, "") catch { _ => return 4 }
+        let t4 = std.perf.now_ns()
+        let tp0 = std.perf.now_ns()
+        let pre = Precompiled.defaults()
+        let tp1 = std.perf.now_ns()
+        let p2 = translate(pre, doc, "") catch { _ => return 4 }
+        let tp2 = std.perf.now_ns()
+        let cfg2 = finish(move p2) catch { _ => return 5 }
+        let tp3 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("precompiled: index=${(tp1 - tp0) / 1000}us translate=${(tp2 - tp1) / 1000}us finish=${(tp3 - tp2) / 1000}us rules=${cfg2.rules.len()}")
+        let cfg = finish(move p) catch { _ => return 5 }
+        let t5 = std.perf.now_ns()
+        let d = bleak.detect.Detector.new(cfg, bleak.detect.Options {})
+        let t6 = std.perf.now_ns()
+        let par = std.tasks.par_map_dynamic(srcs, 4, { s => (try compile_regex(s)).is_ok() })
+        let t7 = std.perf.now_ns()
+        let ok: u64 = 0
+        for x in par { if x { ok += 1 } }
+        std.sys.Stdio.eprintln("toml_parse=${(t1 - t0) / 1000}us rules=${rules.len()} rule_regex=${total_rx / 1000}us core_regex(+fullrt)=${total_core / 1000}us full_regex_runtime_direct=${total_rt / 1000}us pike_rules=$pike pike_mismatch=$diff rule_allowlists=${total_al / 1000}us")
+        std.sys.Stdio.eprintln("translate(all)=${(t4 - t3) / 1000}us finish=${(t5 - t4) / 1000}us detector_new=${(t6 - t5) / 1000}us parallel_compile_all_regexes=${(t7 - t6) / 1000}us n=${srcs.len()} ok=$ok width=${std.tasks.Tasks.width()}")
+        per.sort_by { x, y => y.0.cmp(x.0) }
+        for k in 0..5 {
+            std.sys.Stdio.eprintln("  ${per[k].0 / 1000}us ${per[k].1}")
+        }
+        0
+    }
+}
