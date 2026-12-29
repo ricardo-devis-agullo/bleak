@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Public, reproducible bleak/gitleaks benchmark harness.
+"""Public, reproducible bleak/gitleaks/betterleaks benchmark harness.
 
-`--prepare` downloads or builds every input from public, pinned sources. A later
-plain invocation measures the prepared corpora and writes machine-readable plus
-markdown-table output. The measured machine is expected to be macOS because peak
-RSS is read from `/usr/bin/time -l`; GNU `time -v` is also parsed when present.
+`--prepare` downloads every timed binary from its official release (verified
+against the release checksums file) and prepares every input from public, pinned
+sources. A later plain invocation measures the prepared corpora and writes
+machine-readable plus markdown-table output. Wall time, peak RSS and CPU time come
+from a small fork/exec launcher (`os.wait4`), so macOS and Linux need no `time`.
 """
 import argparse
 import base64
@@ -29,6 +30,10 @@ from collections import Counter, defaultdict
 GITLEAKS_VERSION = "8.30.1"
 GITLEAKS_TAG = "v8.30.1"
 GITLEAKS_COMMIT = "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"
+BLEAK_VERSION = "0.1.0"
+BLEAK_TAG = "v0.1.0"
+BETTERLEAKS_VERSION = "2.0.3"
+BETTERLEAKS_TAG = "v2.0.3"
 EXPRESS_TAG = "v5.3.0"
 EXPRESS_COMMIT = "cf6722bf89a86905281d9160b6482e08166b5ef0"
 KUBERNETES_TAG = "v1.34.9"
@@ -143,48 +148,8 @@ def wait_for_load(label, limit, max_wait, poll=10):
         time.sleep(min(poll, max(1, max_wait - elapsed)))
 
 
-def time_prefix():
-    if sys.platform == "darwin" and Path("/usr/bin/time").exists():
-        return ["/usr/bin/time", "-l"]
-    if Path("/usr/bin/time").exists():
-        return ["/usr/bin/time", "-v"]
-    return []
-
-
-def parse_time_output(stderr):
-    rss = None
-    user = None
-    system = None
-    m = re.search(r"\s*([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys", stderr)
-    if m:
-        user = float(m.group(2))
-        system = float(m.group(3))
-    for line in stderr.splitlines():
-        if "maximum resident set size" in line:
-            try:
-                rss = int(line.strip().split()[0])
-            except (ValueError, IndexError):
-                pass
-        if "Maximum resident set size (kbytes):" in line:
-            try:
-                rss = int(line.rsplit(":", 1)[1].strip()) * 1024
-            except (ValueError, IndexError):
-                pass
-        if "User time (seconds):" in line:
-            try:
-                user = float(line.rsplit(":", 1)[1].strip())
-            except (ValueError, IndexError):
-                pass
-        if "System time (seconds):" in line:
-            try:
-                system = float(line.rsplit(":", 1)[1].strip())
-            except (ValueError, IndexError):
-                pass
-    return rss, user, system
-
-
-def scan_command(tool_path, group, report_path, depth):
-    argv = [str(tool_path), group["mode"]]
+def gitleaks_args(group, report_path, depth):
+    argv = [group["mode"]]
     if group["mode"] in {"dir", "git"}:
         argv.append(group["source"])
     argv += [
@@ -195,8 +160,76 @@ def scan_command(tool_path, group, report_path, depth):
         "--exit-code", "0",
         "--max-decode-depth", str(depth),
     ]
-    argv += group.get("extra_flags", [])
+    return argv + group.get("extra_flags", [])
+
+
+def betterleaks_args(group, report_path, depth, archive_depth):
+    # gitleaks `dir` is betterleaks `fs`; `-f json -r X` is `-o X.json -s`;
+    # `--log-opts TAG` is `--revision TAG`. betterleaks never reads
+    # .gitleaks.toml/.gitleaksignore and has its own rule set, so the gitleaks
+    # `-c`/`-i` flags of the explicit-default row are not translated.
+    argv = [{"dir": "fs"}.get(group["mode"], group["mode"])]
+    if group["mode"] in {"dir", "git"}:
+        argv.append(group["source"])
+    argv += [
+        "-o", str(report_path),
+        "-s",
+        "--no-banner",
+        "-l", "error",
+        "--exit-code", "0",
+        "--max-decode-depth", str(depth),
+    ]
+    extra = list(group.get("extra_flags", []))
+    group_archive = "0"
+    i = 0
+    while i < len(extra):
+        flag = extra[i]
+        value = extra[i + 1] if i + 1 < len(extra) else None
+        if flag == "--log-opts":
+            argv += ["--revision", value]
+        elif flag == "--max-archive-depth":
+            group_archive = value
+        elif flag not in {"-c", "-i"}:
+            raise RuntimeError(f"no betterleaks translation for gitleaks flag {flag}")
+        i += 2
+    # betterleaks' stdin command has no archive expansion and no such flag.
+    if archive_depth == "matched" and group["mode"] != "stdin":
+        argv += ["--max-archive-depth", group_archive]
     return argv
+
+
+def scan_command(tool, group, report_path, depth):
+    if tool.get("kind") == "betterleaks":
+        return [str(tool["path"])] + betterleaks_args(group, report_path, depth, tool.get("archive_depth"))
+    return [str(tool["path"])] + gitleaks_args(group, report_path, depth)
+
+
+# Each command runs under this small launcher, which forks, execs and reports
+# wall time and the child's rusage. On Linux a child's peak RSS starts at the
+# resident size of the process it was forked from, so forking from this harness
+# would report the harness's own memory; the launcher's floor is about 5 MiB.
+LAUNCHER = """
+import os, signal, sys, time
+out, timeout, argv = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+started = time.perf_counter()
+pid = os.fork()
+if pid == 0:
+    try:
+        os.execvp(argv[0], argv)
+    finally:
+        os._exit(127)
+timed_out = 0
+def on_alarm(*_):
+    global timed_out
+    timed_out = 1
+    os.kill(pid, signal.SIGKILL)
+signal.signal(signal.SIGALRM, on_alarm)
+signal.alarm(timeout)
+_, status, ru = os.wait4(pid, 0)
+ended = time.perf_counter()
+with open(out, "w") as f:
+    f.write(" ".join(map(str, [ended - started, os.waitstatus_to_exitcode(status), timed_out, ru.ru_maxrss, ru.ru_utime, ru.ru_stime])))
+"""
 
 
 def run_timed(argv, report_path=None, stdin_path=None, env_extra=None, timeout=900):
@@ -209,39 +242,36 @@ def run_timed(argv, report_path=None, stdin_path=None, env_extra=None, timeout=9
             Path(report_path).unlink()
         except FileNotFoundError:
             pass
-    timed_argv = time_prefix() + [str(x) for x in argv]
-    stdin_handle = open(stdin_path, "rb") if stdin_path else None
+    stdin_handle = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
     load_before = loadavg()
-    started = time.perf_counter()
-    timed_out = False
-    try:
+    with tempfile.TemporaryDirectory() as td:
+        stats = Path(td) / "stats"
         proc = subprocess.run(
-            timed_argv,
-            stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
+            [sys.executable, "-I", "-S", "-c", LAUNCHER, str(stats), str(timeout)] + [str(x) for x in argv],
+            stdin=stdin_handle,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            timeout=timeout,
         )
-    except subprocess.TimeoutExpired as e:
-        proc = e
-        timed_out = True
-    finally:
-        if stdin_handle is not None:
+        if stdin_path:
             stdin_handle.close()
-    ended = time.perf_counter()
-    stderr = (proc.stderr or b"").decode("utf-8", "replace") if hasattr(proc, "stderr") else ""
-    stdout = (proc.stdout or b"").decode("utf-8", "replace") if hasattr(proc, "stdout") else ""
-    rss, user_cpu, system_cpu = parse_time_output(stderr)
+        if not stats.exists():
+            raise RuntimeError(f"launcher failed for {shlex.join(str(x) for x in argv)}: {proc.stderr[-2000:]!r}")
+        wall, returncode, timed_out, maxrss, user_cpu, system_cpu = stats.read_text().split()
+    stdout = proc.stdout.decode("utf-8", "replace")
+    stderr = proc.stderr.decode("utf-8", "replace")
+    # ru_maxrss is bytes on macOS and KiB on Linux.
+    rss = int(maxrss) if sys.platform == "darwin" else int(maxrss) * 1024
+    timed_out = timed_out == "1"
     result = {
         "argv": [str(x) for x in argv],
         "command": shlex.join(str(x) for x in argv),
-        "wall_s": ended - started,
-        "returncode": None if timed_out else proc.returncode,
+        "wall_s": float(wall),
+        "returncode": None if timed_out else int(returncode),
         "timeout": timed_out,
         "max_rss_bytes": rss,
-        "user_cpu_s": user_cpu,
-        "system_cpu_s": system_cpu,
+        "user_cpu_s": float(user_cpu),
+        "system_cpu_s": float(system_cpu),
         "loadavg_before": load_before,
         "loadavg_after": loadavg(),
         "stdout_tail": stdout[-2000:],
@@ -563,16 +593,41 @@ def prepare_corpora(root, repo_root):
     print(f"prepared corpora in {root}", flush=True)
 
 
-def release_asset_for_platform():
-    system = sys.platform
+def release_platform():
     machine = platform.machine().lower()
-    if system == "darwin":
-        arch = "arm64" if machine in {"arm64", "aarch64"} else "x64"
-        return f"gitleaks_{GITLEAKS_VERSION}_darwin_{arch}.tar.gz"
-    if system == "linux":
-        arch = "arm64" if machine in {"arm64", "aarch64"} else "x64"
-        return f"gitleaks_{GITLEAKS_VERSION}_linux_{arch}.tar.gz"
-    raise RuntimeError(f"unsupported release platform for this harness: {system} {machine}")
+    arch = "arm64" if machine in {"arm64", "aarch64"} else "x64"
+    if sys.platform in {"darwin", "linux"}:
+        return sys.platform, arch
+    raise RuntimeError(f"unsupported release platform for this harness: {sys.platform} {machine}")
+
+
+def release_specs():
+    system, arch = release_platform()
+    bleak_os = "macos" if system == "darwin" else system
+    bleak_dir = f"bleak-{BLEAK_VERSION}-{bleak_os}-{arch}"
+    return {
+        "gitleaks-release": {
+            "base": f"https://github.com/gitleaks/gitleaks/releases/download/{GITLEAKS_TAG}",
+            "asset": f"gitleaks_{GITLEAKS_VERSION}_{system}_{arch}.tar.gz",
+            "checksums": f"gitleaks_{GITLEAKS_VERSION}_checksums.txt",
+            "extract_dir": "release",
+            "binary": "gitleaks",
+        },
+        "betterleaks": {
+            "base": f"https://github.com/betterleaks/betterleaks/releases/download/{BETTERLEAKS_TAG}",
+            "asset": f"betterleaks_{BETTERLEAKS_VERSION}_{system}_{arch}.tar.gz",
+            "checksums": "checksums.txt",
+            "extract_dir": "betterleaks-release",
+            "binary": "betterleaks",
+        },
+        "bleak": {
+            "base": f"https://github.com/ricardo-devis-agullo/bleak/releases/download/{BLEAK_TAG}",
+            "asset": f"{bleak_dir}.tar.gz",
+            "checksums": "SHA256SUMS.txt",
+            "extract_dir": "bleak-release",
+            "binary": f"{bleak_dir}/bleak",
+        },
+    }
 
 
 def download(url, dest):
@@ -593,19 +648,18 @@ def urllib_request(url):
     return urllib.request.urlopen(req, timeout=60)
 
 
-def prepare_release_binary(tooldir):
+def prepare_release_binary(tooldir, spec):
     tooldir = Path(tooldir)
-    tooldir.mkdir(parents=True, exist_ok=True)
-    asset = release_asset_for_platform()
-    base = f"https://github.com/gitleaks/gitleaks/releases/download/{GITLEAKS_TAG}"
-    checksums = tooldir / f"gitleaks_{GITLEAKS_VERSION}_checksums.txt"
+    extract_dir = tooldir / spec["extract_dir"]
+    asset = spec["asset"]
+    checksums = tooldir / f"{spec['extract_dir']}-{spec['checksums']}"
     archive = tooldir / asset
-    download(f"{base}/gitleaks_{GITLEAKS_VERSION}_checksums.txt", checksums)
-    download(f"{base}/{asset}", archive)
+    download(f"{spec['base']}/{spec['checksums']}", checksums)
+    download(f"{spec['base']}/{asset}", archive)
     expected = None
     for line in checksums.read_text(encoding="utf-8").splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[-1] == asset:
+        if len(parts) >= 2 and parts[-1].lstrip("*") == asset:
             expected = parts[0]
             break
     if not expected:
@@ -613,8 +667,7 @@ def prepare_release_binary(tooldir):
     actual = sha256_file(archive)
     if actual != expected:
         raise RuntimeError(f"checksum mismatch for {asset}: got {actual}, expected {expected}")
-    extract_dir = tooldir / "release"
-    binary = extract_dir / "gitleaks"
+    binary = extract_dir / spec["binary"]
     marker = extract_dir / "verified-archive-sha256"
     if not binary.exists() or not marker.exists() or marker.read_text().strip() != actual:
         if extract_dir.exists():
@@ -623,15 +676,17 @@ def prepare_release_binary(tooldir):
         with tarfile.open(archive, "r:gz") as tf:
             tf.extractall(extract_dir, filter="data")
         if not binary.exists():
-            raise RuntimeError(f"release archive did not contain gitleaks at expected path")
+            raise RuntimeError(f"{asset} did not contain {spec['binary']}")
         binary.chmod(binary.stat().st_mode | 0o111)
         marker.write_text(actual + "\n", encoding="utf-8")
-    return {"path": str(binary), "archive": str(archive), "archive_sha256": actual, "expected_archive_sha256": expected}
-
-
-def build_bleak(repo_root, output):
-    checked(["blood", "build", "-o", output], cwd=repo_root)
-    return str(output)
+    return {
+        "path": str(binary),
+        "url": f"{spec['base']}/{asset}",
+        "archive": str(archive),
+        "archive_sha256": actual,
+        "expected_archive_sha256": expected,
+        "checksums_file": spec["checksums"],
+    }
 
 
 def build_re2(corpora, output, go_binary):
@@ -646,14 +701,16 @@ def build_re2(corpora, output, go_binary):
 
 
 def prepare_tools(args):
-    release = prepare_release_binary(Path(args.tools))
-    bleak = build_bleak(args.bleak_repo, args.bleak)
-    go = args.go if Path(args.go).exists() else shutil.which("go")
-    if not go:
-        raise RuntimeError("Go not found; install Go or pass --go")
-    re2 = build_re2(args.corpora, args.gitleaks_re2, go)
-    meta = {"release": release, "bleak": bleak, "re2": re2, "go": go}
-    write_json(Path(args.tools) / "prepared-tools.json", meta)
+    tooldir = Path(args.tools)
+    tooldir.mkdir(parents=True, exist_ok=True)
+    meta = {"releases": {key: prepare_release_binary(tooldir, spec) for key, spec in release_specs().items()}}
+    if args.with_re2:
+        go = args.go if Path(args.go).exists() else shutil.which("go")
+        if not go:
+            raise RuntimeError("Go not found; install Go or pass --go")
+        meta["re2"] = build_re2(args.corpora, args.gitleaks_re2, go)
+        meta["go"] = go
+    write_json(tooldir / "prepared-tools.json", meta)
     print(f"prepared tools in {args.tools}", flush=True)
     return meta
 
@@ -737,6 +794,7 @@ def scan_groups(root):
             "-c", str(root / "default-gitleaks.toml"),
             "-i", str(root / "empty-ignore"),
         ],
+        "skip_kinds": ["betterleaks"],
     })
     groups.append({"id": "stdin-huge-minified", "corpus": "huge-minified/bundle.js", "mode": "stdin", "source": str(root / "huge-minified" / "bundle.js")})
     return groups
@@ -828,6 +886,38 @@ def compare_reports(reference_path, candidate_path):
     }
 
 
+def betterleaks_location_key(x):
+    loc = x.get("location", {})
+    commit = x.get("attributes", {}).get("git.sha", "")
+    return (loc.get("path", ""), commit, x.get("match", {}).get("value", ""))
+
+
+def gitleaks_location_key(x):
+    return (x.get("File", ""), x.get("Commit", ""), x.get("Secret", ""))
+
+
+def betterleaks_report_summary(report_path, gitleaks_report_path=None):
+    # betterleaks has its own rule set and JSON schema, so only counts are compared.
+    data = json.load(open(report_path, encoding="utf-8"))
+    findings = data.get("findings", [])
+    scan = data.get("scan", {})
+    out = {
+        "findings": len(findings),
+        "scan_state": scan.get("state"),
+        "bytes_scanned": scan.get("bytes_scanned"),
+        "config_hash": scan.get("config_hash"),
+        "rules": dict(Counter(x.get("rule_id", "") for x in findings).most_common()),
+        "archive_findings": sum(1 for x in findings if "!" in x.get("location", {}).get("path", "")),
+    }
+    if gitleaks_report_path and Path(gitleaks_report_path).exists():
+        ref = json.load(open(gitleaks_report_path, encoding="utf-8"))
+        ours = Counter(betterleaks_location_key(x) for x in findings)
+        theirs = Counter(gitleaks_location_key(x) for x in ref)
+        shared = sum((ours & theirs).values())
+        out.update({"gitleaks_findings": len(ref), "same_file_commit_secret_as_gitleaks": shared})
+    return out
+
+
 def rotate(items, amount):
     if not items:
         return []
@@ -844,6 +934,7 @@ def measure_scan_group(group, depth, tools, correctness_tools, outdir, group_ind
     if raw_path.exists():
         raw_path.unlink()
 
+    tools = [t for t in tools if t.get("kind") not in group.get("skip_kinds", [])]
     load_gate = wait_for_load(bench_id, load_limit, load_max_wait)
     stdin_path = group["source"] if group["mode"] == "stdin" else None
     rows = []
@@ -851,7 +942,7 @@ def measure_scan_group(group, depth, tools, correctness_tools, outdir, group_ind
     def one(tool, phase, round_index):
         report = group_dir / f"{tool['key']}.json"
         row = run_timed(
-            scan_command(tool["path"], group, report, depth),
+            scan_command(tool, group, report, depth),
             report_path=report,
             stdin_path=stdin_path,
             timeout=timeout,
@@ -890,13 +981,20 @@ def measure_scan_group(group, depth, tools, correctness_tools, outdir, group_ind
         summaries[tool["key"]] = summarize([r for r in rows if r["phase"] == "measured" and r["tool"] == tool["key"]])
 
     reports = {}
+    betterleaks_reports = {}
     for tool in tools + correctness_tools:
         p = group_dir / f"{tool['key']}.json"
         if p.exists():
-            reports[tool["key"]] = p
+            (betterleaks_reports if tool.get("kind") == "betterleaks" else reports)[tool["key"]] = p
 
     correctness = {}
     ref_report = reports.get("gitleaks-release")
+    betterleaks_findings = {}
+    for key, report in sorted(betterleaks_reports.items()):
+        try:
+            betterleaks_findings[key] = betterleaks_report_summary(report, ref_report)
+        except Exception as e:
+            betterleaks_findings[key] = {"error": str(e)}
     if ref_report:
         for key, cand_report in sorted(reports.items()):
             if key == "gitleaks-release":
@@ -915,6 +1013,7 @@ def measure_scan_group(group, depth, tools, correctness_tools, outdir, group_ind
         "load_gate": load_gate,
         "tools": summaries,
         "correctness_vs_release": correctness,
+        "betterleaks_findings": betterleaks_findings,
         "raw_path": str(raw_path),
     }
     write_json(group_dir / "summary.json", result)
@@ -932,7 +1031,7 @@ def measure_startup(tools, outdir, timeout, load_limit, load_max_wait):
     configs = []
     group = {"mode": "dir", "source": str(empty), "corpus": "empty", "id": "empty", "extra_flags": []}
     for tool in tools:
-        configs.append({"key": f"{tool['key']}:empty-dir", "tool": tool["key"], "kind": "empty-dir", "argv": scan_command(tool["path"], group, startup_dir / f"{tool['key']}-empty.json", 5), "report": startup_dir / f"{tool['key']}-empty.json"})
+        configs.append({"key": f"{tool['key']}:empty-dir", "tool": tool["key"], "kind": "empty-dir", "argv": scan_command(tool, group, startup_dir / f"{tool['key']}-empty.json", 5), "report": startup_dir / f"{tool['key']}-empty.json"})
         configs.append({"key": f"{tool['key']}:version", "tool": tool["key"], "kind": "version", "argv": [tool["path"], "version"], "report": None})
     rows = []
     rounds = 15
@@ -963,7 +1062,7 @@ def measure_homebrew_crosscheck(rows, tool, outdir, timeout):
         report = cross_dir / f"{row['id']}.json"
         stdin_path = group["source"] if group["mode"] == "stdin" else None
         print(f"homebrew correctness cross-check {row['id']}", flush=True)
-        timed = run_timed(scan_command(tool["path"], group, report, depth), report_path=report, stdin_path=stdin_path, timeout=timeout)
+        timed = run_timed(scan_command(tool, group, report, depth), report_path=report, stdin_path=stdin_path, timeout=timeout)
         timed.update({"benchmark": row["id"], "tool": tool["key"], "purpose": "correctness-crosscheck-not-a-performance-measurement"})
         append_jsonl(raw_path, timed)
         ref = Path(outdir) / "scan" / row["id"] / "gitleaks-release.json"
@@ -983,7 +1082,9 @@ def measure_scaling(root, bleak_tool, outdir, timeout, load_limit, load_max_wait
     result = {}
     for corpus in ["npm-packages", "vscode"]:
         group = {"mode": "dir", "source": str(Path(root) / corpus), "corpus": corpus, "id": corpus, "extra_flags": []}
-        configs = [{"key": f"bleak-threads-{n}", "threads": n} for n in [1, 2, 4, 8, 10]]
+        cpus = os.cpu_count() or 1
+        thread_counts = sorted({n for n in [1, 2, 4, 8] if n < cpus} | {cpus})
+        configs = [{"key": f"bleak-threads-{n}", "threads": n} for n in thread_counts]
         raw_path = scaling_dir / f"{corpus}-runs.jsonl"
         if raw_path.exists():
             raw_path.unlink()
@@ -993,7 +1094,7 @@ def measure_scaling(root, bleak_tool, outdir, timeout, load_limit, load_max_wait
         def one(cfg, phase, round_index):
             report = scaling_dir / f"{corpus}-{cfg['key']}.json"
             row = run_timed(
-                scan_command(bleak_tool["path"], group, report, 0),
+                scan_command(bleak_tool, group, report, 0),
                 report_path=report,
                 env_extra={"BLOOD_THREADS": cfg["threads"]},
                 timeout=timeout,
@@ -1017,7 +1118,7 @@ def measure_scaling(root, bleak_tool, outdir, timeout, load_limit, load_max_wait
             summaries[cfg["key"]] = summarize([r for r in rows if r["phase"] == "measured" and r["config"] == cfg["key"]])
         correctness = {}
         ref = scaling_dir / f"{corpus}-bleak-threads-1.json"
-        for n in [2, 4, 8, 10]:
+        for n in thread_counts[1:]:
             cand = scaling_dir / f"{corpus}-bleak-threads-{n}.json"
             if ref.exists() and cand.exists():
                 correctness[f"threads-{n}-vs-1"] = compare_reports(ref, cand)
@@ -1110,46 +1211,82 @@ def detect_regex_engine(path):
     return "unknown"
 
 
-def go_build_version(path):
-    candidates = ["/usr/local/go/bin/go", shutil.which("go")]
+def go_build_info(path, go_binary=None):
+    candidates = [go_binary, "/usr/local/go/bin/go", shutil.which("go")]
     for go in candidates:
-        if not go:
+        if not go or not Path(go).exists():
             continue
         r = run_plain([go, "version", "-m", str(path)], timeout=10)
         if r.returncode == 0 and r.stdout:
             m = re.match(r".*?:\s+(go\d+(?:\.\d+)+)", r.stdout.splitlines()[0])
             if m:
-                return m.group(1)
-    return None
+                return m.group(1), "github.com/wasilibs/go-re2" in r.stdout
+    return None, None
 
 
-def tool_metadata(tools):
-    out = {tool["key"]: binary_metadata(tool["path"]) for tool in tools}
+def tool_metadata(tools, go_binary=None):
+    out = {}
     for tool in tools:
-        if tool["key"].startswith("gitleaks"):
-            out[tool["key"]]["regex_engine"] = detect_regex_engine(tool["path"])
-            out[tool["key"]]["go_build_version"] = go_build_version(tool["path"])
+        meta = binary_metadata(tool["path"])
+        if tool.get("kind") in {"gitleaks", "betterleaks"}:
+            meta["go_build_version"], links_go_re2 = go_build_info(tool["path"], go_binary)
+            if tool["kind"] == "gitleaks":
+                meta["regex_engine"] = detect_regex_engine(tool["path"])
+            else:
+                meta["regex_engine"] = "go-re2 (default `--regex-engine re2`)" if links_go_re2 else "default `--regex-engine re2`"
+        out[tool["key"]] = meta
     return out
 
 
-def machine_metadata():
-    mem = run_plain(["sysctl", "-n", "hw.memsize"])
-    cpu = run_plain(["sysctl", "-n", "machdep.cpu.brand_string"])
-    model = run_plain(["sysctl", "-n", "hw.model"])
-    perf = run_plain(["sysctl", "-n", "hw.perflevel0.physicalcpu"])
-    eff = run_plain(["sysctl", "-n", "hw.perflevel1.physicalcpu"])
+def linux_machine_metadata():
+    cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+    models = re.findall(r"(?m)^model name\s*:\s*(.+)$", cpuinfo)
+    cores = set(re.findall(r"(?ms)^physical id\s*:\s*(\d+).*?^core id\s*:\s*(\d+)", cpuinfo))
+    mem = re.search(r"(?m)^MemTotal:\s+(\d+) kB", Path("/proc/meminfo").read_text(encoding="utf-8"))
+    os_release = {}
+    if Path("/etc/os-release").exists():
+        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition("=")
+            os_release[k] = v.strip('"')
+    governor = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
     return {
+        "processor": models[0].strip() if models else platform.processor(),
+        "physical_cores": len(cores) or None,
+        "logical_cpus": os.cpu_count(),
+        "memory_bytes": int(mem.group(1)) * 1024 if mem else None,
+        "os": os_release.get("PRETTY_NAME"),
+        "cpu_governor": governor.read_text().strip() if governor.exists() else None,
+    }
+
+
+def mac_machine_metadata():
+    def sysctl(name):
+        r = run_plain(["sysctl", "-n", name])
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    def as_int(x):
+        return int(x) if x and x.isdigit() else None
+
+    return {
+        "processor": sysctl("machdep.cpu.brand_string") or platform.processor(),
+        "model": sysctl("hw.model"),
+        "performance_cores": as_int(sysctl("hw.perflevel0.physicalcpu")),
+        "efficiency_cores": as_int(sysctl("hw.perflevel1.physicalcpu")),
+        "logical_cpus": os.cpu_count(),
+        "memory_bytes": as_int(sysctl("hw.memsize")),
+    }
+
+
+def machine_metadata():
+    out = {
         "platform": platform.platform(),
         "machine": platform.machine(),
-        "processor": cpu.stdout.strip() if cpu.returncode == 0 else platform.processor(),
-        "model": model.stdout.strip() if model.returncode == 0 else None,
-        "performance_cores": int(perf.stdout.strip()) if perf.returncode == 0 and perf.stdout.strip().isdigit() else None,
-        "efficiency_cores": int(eff.stdout.strip()) if eff.returncode == 0 and eff.stdout.strip().isdigit() else None,
-        "memory_bytes": int(mem.stdout.strip()) if mem.returncode == 0 and mem.stdout.strip().isdigit() else None,
         "python": sys.version.split()[0],
         "initial_loadavg": loadavg(),
         "initial_uptime": uptime_text(),
     }
+    out.update(mac_machine_metadata() if sys.platform == "darwin" else linux_machine_metadata())
+    return out
 
 
 def fmt_s(x):
@@ -1167,12 +1304,22 @@ def fmt_mib(x):
 def cell(s):
     if not s or s.get("median_s") is None:
         return "—"
+    if s.get("failures"):
+        return f"failed ({s['failures']}/{s['n']})"
     return f"{s['median_s']:.3f} ({s['p10_s']:.3f}–{s['p90_s']:.3f})"
+
+
+def speedup(tools, other):
+    a = tools.get("bleak", {}).get("median_s")
+    b = tools.get(other, {}).get("median_s")
+    if not a or not b or tools[other].get("failures") or tools["bleak"].get("failures"):
+        return "—"
+    return f"{b / a:.2f}×" if b < a else f"{b / a:.1f}×"
 
 
 def render_markdown(results, path):
     lines = []
-    lines.append("# bleak vs gitleaks benchmark tables (generated)")
+    lines.append("# bleak vs gitleaks vs betterleaks benchmark tables (generated)")
     lines.append("")
     lines.append("Generated by `tools/bench/run_all.py`. The committed analysis is in `BENCHMARKS.md`.")
     lines.append("")
@@ -1195,23 +1342,26 @@ def render_markdown(results, path):
     lines.append("")
     lines.append("## Scan performance")
     lines.append("")
+    lines.append("Speed-ups are the other tool's median divided by bleak's, so below 1.0× means the other tool is faster. "
+                 "`betterleaks` runs with its defaults (archive depth 8); `betterleaks-matched` passes the same archive depth as the gitleaks/bleak row (0 except the archive probe).")
+    lines.append("")
+    with_re2 = any("gitleaks-re2" in row["tools"] for row in results["scan"])
+    keys = ["bleak", "gitleaks-release"] + (["gitleaks-re2"] if with_re2 else []) + ["betterleaks", "betterleaks-matched"]
+    mem_keys = ["bleak", "gitleaks-release", "betterleaks-matched"]
     for depth in ["default", "0"]:
         lines.append(f"### decode depth: {'default (5)' if depth == 'default' else '0'}")
         lines.append("")
-        lines.append("| corpus/mode | bleak s (p10–p90) | release s | source RE2 s | speed-up vs release | RSS MiB bleak/release | CPU s bleak/release |")
-        lines.append("|---|---:|---:|---:|---:|---:|---:|")
+        lines.append("| corpus/mode | " + " | ".join(f"{k} s" for k in keys) + " | speed-up vs gitleaks | speed-up vs betterleaks-matched | RSS MiB " + "/".join(mem_keys) + " | CPU s " + "/".join(mem_keys) + " |")
+        lines.append("|---|" + "---:|" * (len(keys) + 4))
         for row in results["scan"]:
             if row["decode_depth"] != depth:
                 continue
             t = row["tools"]
-            speed = "—"
-            if t.get("bleak", {}).get("median_s") and t.get("gitleaks-release", {}).get("median_s"):
-                speed = f"{t['gitleaks-release']['median_s'] / t['bleak']['median_s']:.1f}×"
             lines.append(
-                f"| `{row['group']['corpus']}` / {row['group']['mode']} | {cell(t.get('bleak'))} | {cell(t.get('gitleaks-release'))} | "
-                f"{cell(t.get('gitleaks-re2'))} | {speed} | "
-                f"{fmt_mib(t.get('bleak', {}).get('median_rss_bytes'))}/{fmt_mib(t.get('gitleaks-release', {}).get('median_rss_bytes'))} | "
-                f"{fmt_cpu(t.get('bleak', {}).get('median_cpu_s'))}/{fmt_cpu(t.get('gitleaks-release', {}).get('median_cpu_s'))} |"
+                f"| `{row['group']['corpus']}` / {row['group']['mode']} | " + " | ".join(cell(t.get(k)) for k in keys) + " | "
+                f"{speedup(t, 'gitleaks-release')} | {speedup(t, 'betterleaks-matched')} | "
+                + "/".join(fmt_mib(t.get(k, {}).get("median_rss_bytes")) for k in mem_keys) + " | "
+                + "/".join(fmt_cpu(t.get(k, {}).get("median_cpu_s")) for k in mem_keys) + " |"
             )
         lines.append("")
     lines.append("## Correctness vs the official gitleaks release")
@@ -1227,6 +1377,24 @@ def render_markdown(results, path):
                 f"| `{row['group']['corpus']}` / {row['group']['mode']} | {row['decode_depth']} | {key} | {c['candidate_count']} | {c['reference_count']} | "
                 f"{c['only_candidate']} | {c['only_reference']} | {c['field_difference_total']} | {'yes' if c['exact_record_multiset_equal'] else 'no'} |"
             )
+    lines.append("")
+    lines.append("## betterleaks finding counts")
+    lines.append("")
+    lines.append("betterleaks has its own rule set, expands archives by default and never reads `.gitleaks.toml`/`.gitleaksignore`, so its reports are not expected to match gitleaks. "
+                 "`shared` counts betterleaks findings with the same file, commit and secret as a gitleaks finding (line numbers are not compared: in git mode the two tools number lines differently).")
+    lines.append("")
+    lines.append("| corpus/mode | decode | gitleaks | bleak | betterleaks | betterleaks-matched | shared (matched) | betterleaks-matched bytes scanned |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+    for row in results["scan"]:
+        b = row.get("betterleaks_findings", {})
+        if not b:
+            continue
+        c = row.get("correctness_vs_release", {}).get("bleak", {})
+        d, m = b.get("betterleaks", {}), b.get("betterleaks-matched", {})
+        lines.append(
+            f"| `{row['group']['corpus']}` / {row['group']['mode']} | {row['decode_depth']} | {c.get('reference_count', '—')} | {c.get('candidate_count', '—')} | "
+            f"{d.get('findings', '—')} | {m.get('findings', '—')} | {m.get('same_file_commit_secret_as_gitleaks', '—')} | {m.get('bytes_scanned', '—')} |"
+        )
     lines.append("")
     lines.append("## Startup cost")
     lines.append("")
@@ -1244,7 +1412,7 @@ def render_markdown(results, path):
         lines.append("")
         lines.append("| configuration | median s (p10–p90) | speed-up vs 1 thread | median CPU s | median RSS MiB |")
         lines.append("|---|---:|---:|---:|---:|")
-        for key, s in sorted(data["configs"].items()):
+        for key, s in sorted(data["configs"].items(), key=lambda kv: int(kv[0].rsplit("-", 1)[1])):
             speed = "—" if not one or not s.get("median_s") else f"{one / s['median_s']:.2f}×"
             lines.append(f"| {key} | {s['median_s']:.3f} ({s['p10_s']:.3f}–{s['p90_s']:.3f}) | {speed} | {fmt_cpu(s['median_cpu_s'])} | {fmt_mib(s['median_rss_bytes'])} |")
         lines.append("")
@@ -1264,13 +1432,16 @@ def parse_args():
     parser.add_argument("--corpora", default="/tmp/bleak-benchmark-corpora.noindex")
     parser.add_argument("--output", default="/tmp/bleak-benchmark-results.noindex")
     parser.add_argument("--tools", default="/tmp/bleak-benchmark-tools.noindex")
-    parser.add_argument("--bleak", default="/tmp/pub-bleak")
-    parser.add_argument("--gitleaks-release", default="/tmp/bleak-benchmark-tools.noindex/release/gitleaks")
+    parser.add_argument("--bleak", default=None, help="bleak binary (default: the verified release under --tools)")
+    parser.add_argument("--gitleaks-release", default=None, help="gitleaks binary (default: the verified release under --tools)")
+    parser.add_argument("--betterleaks", default=None, help="betterleaks binary (default: the verified release under --tools)")
+    parser.add_argument("--with-re2", action="store_true", help="also build (in --prepare) and time a gitleaks go-re2 control from source")
     parser.add_argument("--gitleaks-re2", default="/tmp/bleak-benchmark-tools.noindex/gitleaks-v8.30.1-gore2regex")
     parser.add_argument("--homebrew", default="/opt/homebrew/bin/gitleaks")
     parser.add_argument("--bleak-repo", default=str(repo))
     parser.add_argument("--go", default="/usr/local/go/bin/go")
     parser.add_argument("--prepare", action="store_true", help="prepare corpora and tools, then exit")
+    parser.add_argument("--render", metavar="SUMMARY_JSON", help="only regenerate BENCHMARKS.generated.md next to an existing summary.json")
     parser.add_argument("--skip-scans", action="store_true")
     parser.add_argument("--skip-startup", action="store_true")
     parser.add_argument("--skip-scaling", action="store_true")
@@ -1282,7 +1453,12 @@ def parse_args():
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--load-limit", type=float, default=3.0)
     parser.add_argument("--load-max-wait", type=int, default=1800)
-    return parser.parse_args()
+    args = parser.parse_args()
+    specs = release_specs()
+    for key, attr in [("bleak", "bleak"), ("gitleaks-release", "gitleaks_release"), ("betterleaks", "betterleaks")]:
+        if getattr(args, attr) is None:
+            setattr(args, attr, str(Path(args.tools) / specs[key]["extract_dir"] / specs[key]["binary"]))
+    return args
 
 
 def main():
@@ -1290,6 +1466,10 @@ def main():
     if args.prepare:
         prepare_corpora(args.corpora, args.bleak_repo)
         prepare_tools(args)
+        return
+    if args.render:
+        summary = Path(args.render)
+        render_markdown(json.loads(summary.read_text(encoding="utf-8")), summary.parent / "BENCHMARKS.generated.md")
         return
 
     missing = []
@@ -1300,11 +1480,14 @@ def main():
         raise RuntimeError(f"corpora are not prepared ({', '.join(missing)} missing); run: python3 tools/bench/run_all.py --prepare")
 
     performance_tools = [
-        {"key": "bleak", "path": args.bleak},
-        {"key": "gitleaks-release", "path": args.gitleaks_release},
-        {"key": "gitleaks-re2", "path": args.gitleaks_re2},
+        {"key": "bleak", "kind": "bleak", "path": args.bleak},
+        {"key": "gitleaks-release", "kind": "gitleaks", "path": args.gitleaks_release},
+        {"key": "betterleaks", "kind": "betterleaks", "path": args.betterleaks, "archive_depth": "default"},
+        {"key": "betterleaks-matched", "kind": "betterleaks", "path": args.betterleaks, "archive_depth": "matched", "startup": False},
     ]
-    homebrew = {"key": "gitleaks-homebrew", "path": args.homebrew}
+    if args.with_re2:
+        performance_tools.insert(2, {"key": "gitleaks-re2", "kind": "gitleaks", "path": args.gitleaks_re2})
+    homebrew = {"key": "gitleaks-homebrew", "kind": "gitleaks", "path": args.homebrew}
     homebrew_enabled = False
     homebrew_note = "not present"
     if not args.skip_homebrew_crosscheck and Path(homebrew["path"]).exists():
@@ -1315,7 +1498,7 @@ def main():
             homebrew_note = "version matched; used for startup measurements and untimed correctness cross-checks (its regex engine is reported in tool metadata)"
         else:
             homebrew_note = f"present but version output did not match {GITLEAKS_VERSION}: {version_text!r}"
-    startup_tools = performance_tools + ([homebrew] if homebrew_enabled else [])
+    startup_tools = [t for t in performance_tools if t.get("startup", True)] + ([homebrew] if homebrew_enabled else [])
 
     for tool in startup_tools:
         if not Path(tool["path"]).exists():
@@ -1323,8 +1506,8 @@ def main():
 
     outdir = Path(args.output)
     outdir.mkdir(parents=True, exist_ok=True)
-    blood_version = run_plain(["blood", "--version"])
-    go_version = run_plain([args.go, "version"]) if Path(args.go).exists() else run_plain(["go", "version"])
+    go = args.go if Path(args.go).exists() else shutil.which("go")
+    go_version = run_plain([go, "version"]) if go else None
     prepared_tools = {}
     prepared_path = Path(args.tools) / "prepared-tools.json"
     if prepared_path.exists():
@@ -1336,18 +1519,19 @@ def main():
         "metadata": {
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "machine": machine_metadata(),
-            "tools": tool_metadata(startup_tools),
-            "blood_version": (blood_version.stdout + blood_version.stderr).strip(),
-            "go_version": (go_version.stdout + go_version.stderr).strip(),
+            "tools": tool_metadata(startup_tools, go),
+            "go_version": (go_version.stdout + go_version.stderr).strip() if go_version else None,
             "homebrew_crosscheck": homebrew_note,
             "prepared_tools": prepared_tools,
             "pins": {
                 "gitleaks": {"tag": GITLEAKS_TAG, "commit": GITLEAKS_COMMIT},
+                "bleak": {"tag": BLEAK_TAG},
+                "betterleaks": {"tag": BETTERLEAKS_TAG},
                 "express": {"tag": EXPRESS_TAG, "commit": EXPRESS_COMMIT},
                 "kubernetes": {"tag": KUBERNETES_TAG, "commit": KUBERNETES_COMMIT},
                 "vscode": {"tag": VSCODE_TAG, "commit": VSCODE_COMMIT},
             },
-            "method": "rotating interleaved runs; one warmup per configuration; 7 measured runs when every pilot was <=5 s, otherwise 3 measured runs; wall time measured in Python; peak RSS and CPU time parsed from /usr/bin/time; timed groups start only when the one-minute load average is below the configured limit",
+            "method": "rotating interleaved runs; one warmup per configuration; 7 measured runs when every pilot was <=5 s, otherwise 3 measured runs; wall time, peak RSS and CPU time measured by a small fork/exec launcher around each command (time.perf_counter and os.wait4 rusage); timed groups start only when the one-minute load average is below the configured limit",
             "load_limit": args.load_limit,
         },
         "corpora": corpus_stats(args.corpora),

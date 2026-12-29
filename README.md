@@ -16,8 +16,9 @@ tokens, private keys, passwords) in directories, files, standard input and git h
 
 It aims to behave exactly like gitleaks: the same 222 default rules, the same findings, the same
 JSON, CSV, SARIF and JUnit reports, the same command line, configuration files, `.gitleaksignore`,
-baselines and exit codes. It is faster, especially on large and minified files; see
-[Benchmarks](#benchmarks).
+baselines and exit codes. It is faster than gitleaks, especially on large and minified files.
+[betterleaks](https://github.com/betterleaks/betterleaks), the gitleaks author's successor, is
+faster than bleak on many large workloads; see [Benchmarks](#benchmarks).
 
 bleak is not affiliated with the gitleaks project. All credit for the rules and the detection
 design goes to gitleaks and its contributors.
@@ -81,21 +82,33 @@ If you find any other difference, please [open an issue](../../issues) with a mi
 
 ## Benchmarks
 
-Median wall time against the official gitleaks 8.30.1 release on an Apple M1 Pro, default
-settings (decode depth 5), warm cache. Findings were identical in all 26 corpus scans.
+Median wall time of the official release binaries of gitleaks 8.30.1, betterleaks 2.0.3 and
+bleak 0.1.0 on a 6-core Intel i5-9600K running Linux, default settings (decode depth 5), warm
+cache. betterleaks runs with archive expansion off, as gitleaks and bleak do by default. bleak's
+findings were identical to gitleaks' in all 26 corpus scans.
 
-| workload | gitleaks | bleak | faster |
-|---|---:|---:|---:|
-| 71 MB of npm packages | 3.09 s | 0.25 s | 12.3× |
-| vscode 1.107.1 | 6.29 s | 0.47 s | 13.5× |
-| kubernetes 1.34.9 | 7.38 s | 0.93 s | 8.0× |
-| one 50 MB minified file | 3.83 s | 0.20 s | 19.6× |
-| 50,000 tiny files | 2.87 s | 0.88 s | 3.2× |
-| gitleaks git history | 0.89 s | 0.59 s | 1.5× |
+| workload | gitleaks | betterleaks | bleak | bleak vs gitleaks | bleak vs betterleaks |
+|---|---:|---:|---:|---:|---:|
+| two JS bundles (0.8 MB) | 0.46 s | 0.10 s | 0.01 s | 42× faster | 9.2× faster |
+| 71 MB of npm packages | 2.35 s | 0.26 s | 0.27 s | 8.7× faster | 1.04× slower |
+| vscode 1.107.1 | 3.51 s | 0.54 s | 0.48 s | 7.3× faster | 1.1× faster |
+| kubernetes 1.34.9 | 3.89 s | 0.73 s | 0.92 s | 4.2× faster | 1.3× slower |
+| one 50 MB minified file | 4.23 s | 0.18 s | 0.26 s | 16× faster | 1.5× slower |
+| 50,000 tiny files | 1.71 s | 0.18 s | 0.55 s | 3.1× faster | 3.1× slower |
+| express git history | 0.92 s | 0.29 s | 0.52 s | 1.8× faster | 1.8× slower |
+| gitleaks git history | 0.88 s | 0.62 s | 0.54 s | 1.6× faster | 1.2× faster |
 
-Part of the gap on small inputs is startup: the official release uses the go-re2 regex engine,
-which takes about 0.3 s to start, while bleak's rules are compiled into the binary. Git history is
-bounded by `git` itself, and bleak does not yet expand archives (`--max-archive-depth`).
+bleak is faster than gitleaks everywhere. Part of the gap on small inputs is startup: the official
+gitleaks release uses the go-re2 regex engine, which takes about 0.37 s to start, while bleak's
+rules are compiled into the binary (6 ms; betterleaks starts in 42 ms).
+
+betterleaks is faster than bleak on most of the large workloads above, and usually uses less CPU.
+bleak is faster on small inputs, on the gitleaks history and, with decoding turned off
+(`--max-decode-depth 0`), on npm packages (1.8×) and vscode (1.6×). betterleaks is a different
+scanner: it has 506 rules to gitleaks' 222, scans more files (gitleaks' default allowlist skips,
+for example, vendored Go modules), does not read `.gitleaks.toml` or `.gitleaksignore`, and its
+findings differ, so these numbers compare the two tools' default behavior on the same input.
+bleak does not yet expand archives (`--max-archive-depth`).
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the method, corpora, every number and the caveats.
 
