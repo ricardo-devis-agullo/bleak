@@ -26,6 +26,16 @@ design goes to gitleaks and its contributors.
 > **Status:** early (0.x). Blood itself is pre-alpha.
 > Compare bleak with gitleaks on your own inputs before relying on it.
 
+## bleak or bleaks?
+
+[bleaks](https://github.com/ricardo-devis-agullo/bleaks) is the same idea for betterleaks: a Blood
+port of betterleaks 2.0.3 with identical findings, faster than betterleaks on every benchmark.
+
+- **Use bleak** if you need gitleaks compatibility: `.gitleaks.toml` allowlists, `.gitleaksignore`
+  fingerprints, baselines, SARIF/CSV/JUnit reports or gitleaks' command line.
+- **Use bleaks** for the fastest scans, betterleaks' larger rule set (506 rules), archive scanning
+  and betterleaks' JSON report. Its configuration and ignore files use betterleaks' formats.
+
 ## Install
 
 Download a binary for your platform from the [releases](../../releases) page and check it
